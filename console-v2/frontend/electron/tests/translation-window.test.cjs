@@ -1,13 +1,14 @@
 'use strict';
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
+const {EventEmitter}=require('node:events');
 const {TranslationWindows}=require('../main/translation-windows.cjs');
-function setup(){
+function setup(ocr){
  const handlers=new Map(),area={x:0,y:0,width:1920,height:1080};let bounds={x:200,y:160,width:420,height:360};
- const windows=new TranslationWindows({ipcMain:{handle:(name,callback)=>handlers.set(name,callback)},screen:{getDisplayNearestPoint:()=>({workArea:area})},translation:{cancel(){}}});
+ const windows=new TranslationWindows({ipcMain:{handle:(name,callback)=>handlers.set(name,callback)},screen:{getDisplayNearestPoint:()=>({workArea:area})},translation:{cancel(){}},ocr,raisePopup:async()=>true});
  windows.guard=()=>{};
  windows.popup={getBounds:()=>({...bounds}),setPosition:(x,y)=>{bounds={...bounds,x,y};},setSize:(width,height)=>{bounds={...bounds,width,height};},hide(){}};
- return {windows,gesture:input=>handlers.get('yuki:translation-gesture')({},input),bounds:()=>({...bounds})};
+ return {windows,gesture:input=>handlers.get('yuki:translation-gesture')({},input),captureRegion:region=>handlers.get('yuki:capture-region')({},region),bounds:()=>({...bounds})};
 }
 test('quick queued window drag uses event coordinates and keeps the title reachable',()=>{
  const {gesture,bounds}=setup();
@@ -29,8 +30,8 @@ test('window gesture rejects malformed coordinates and unauthorized bounds field
  for(const input of [null,{phase:'start',kind:'exec',x:0,y:0},{phase:'update',x:Infinity,y:0},{phase:'update',x:'10',y:0},{phase:'start',kind:'move',x:0,y:0,width:9999}])assert.throws(()=>gesture(input),/窗口/);
 });
 test('outside clicks dismiss completed inactive popups using logical screen coordinates',()=>{
- const {windows}=setup();let phase='loading',closed=0;
- windows.translation.snapshot=()=>({phase});
+ const {windows}=setup();let phase='loading',closed=0,awaitingContinuation=false;
+ windows.translation.snapshot=()=>({phase,awaitingContinuation});
  windows.screen.screenToDipPoint=({x,y})=>({x:x/2,y:y/2});
  Object.assign(windows.popup,{isDestroyed:()=>false,isVisible:()=>true,hide:()=>{closed++;}});
  windows.dismissOutside({x:200,y:200});assert.equal(closed,0);
@@ -39,5 +40,58 @@ test('outside clicks dismiss completed inactive popups using logical screen coor
  windows.gesture={kind:'move'};
  windows.dismissOutside({x:200,y:200});assert.equal(closed,0);
  windows.gesture=null;
+ awaitingContinuation=true;
+ windows.dismissOutside({x:200,y:200});assert.equal(closed,0);
+ awaitingContinuation=false;
  windows.dismissOutside({x:200,y:200});assert.equal(closed,1);
+ phase='error';
+ windows.dismissOutside({x:200,y:200});assert.equal(closed,2);
+});
+test('a failed popup load is replaced before showing the translation',async()=>{
+ let created=0,shown=0,raised=0;
+ class Popup extends EventEmitter {
+  constructor(){super();this.attempt=++created;this.webContents=Object.assign(new EventEmitter(),{setWindowOpenHandler(){},send(){}});}
+  setMenuBarVisibility(){} setBounds(){} showInactive(){shown++;}
+  getNativeWindowHandle(){return Buffer.alloc(8);}
+  setAlwaysOnTop(value,level){assert.equal(shown,1);assert.equal(value,true);assert.equal(level,'floating');raised++;}
+  isDestroyed(){return !!this.destroyed;}
+  destroy(){this.destroyed=true;this.emit('closed');}
+  async loadURL(){if(this.attempt===1)throw Error('renderer unavailable');}
+ }
+ const {windows}=setup();windows.popup=null;windows.BrowserWindow=Popup;
+ windows.translation.enabled=true;windows.translation.state={method:'selection'};
+ windows.translation.snapshot=()=>windows.translation.state;
+ windows.screen.screenToDipPoint=point=>point;
+ await windows.show({x:10,y:20});
+ assert.equal(created,2);assert.equal(shown,1);assert.equal(raised,1);
+ windows.popup.emit('resize');
+ assert.deepEqual(windows.popupSize,{width:420,height:360});
+ windows.popup.emit('will-resize',{}, {width:500,height:400});
+ assert.deepEqual(windows.popupSize,{width:500,height:400});
+});
+test('a small OCR crop is enlarged, and a failed second page preserves the pending text',async()=>{
+ let fail=true;
+ const {windows,captureRegion}=setup({async recognize(){if(fail)throw Error('没有识别到文字');return {text:'before the guests arrived.'};}});
+ const state={awaitingContinuation:true,phase:'done',source:'She opened the door',text:'她打开了门。'};
+ const selections=[];let cropped,resized,restored=0;
+ Object.assign(windows.translation,{
+  enabled:true,generation:1,snapshot:()=>({...state}),update:change=>Object.assign(state,change),
+  async acceptSelection(event,method){selections.push({event,method});state.awaitingContinuation=false;}
+ });
+ windows.restorePopup=()=>{restored++;};
+ const prepareCrop=()=>{
+  windows.overlay={getContentBounds:()=>({x:120,y:0,width:600,height:400}),destroy(){}};
+  windows.captureImage={getSize:()=>({width:1200,height:1000}),crop:rect=>{
+   cropped=rect;
+   return {getSize:()=>({width:rect.width,height:rect.height}),resize:options=>{resized=options;return {toPNG:()=>Buffer.alloc(1)};}};
+  }};
+ };
+ const region={x:10,y:20,width:80,height:20};
+ prepareCrop();await captureRegion(region);
+ assert.equal(restored,1);assert.equal(state.awaitingContinuation,true);assert.equal(state.source,'She opened the door');assert.match(state.error,/没有识别到文字/);
+ assert.deepEqual(cropped,{x:20,y:50,width:160,height:50});
+ assert.deepEqual(resized,{width:346,height:108,quality:'best'});
+ fail=false;prepareCrop();await captureRegion(region);
+ assert.deepEqual(selections,[{event:{text:'before the guests arrived.',x:210,y:40},method:'ocr'}]);
+ assert.equal(state.awaitingContinuation,false);
 });

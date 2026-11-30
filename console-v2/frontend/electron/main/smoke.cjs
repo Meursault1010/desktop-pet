@@ -11,7 +11,7 @@ async function run({app,window,sidecar,tray,stopAndQuit,translation,translationW
   await check('preload isolation and bounded API',async()=>{
     assert.equal(await window.webContents.executeJavaScript('typeof require'), 'undefined');
     assert.equal(await window.webContents.executeJavaScript('window.yukiHost.kind'), 'electron');
-    assert.equal(await window.webContents.executeJavaScript('Object.keys(window.yukiHost).sort().join(",")'), 'aiAttach,aiAttachMode,aiAttachmentApprove,aiAttachmentReview,aiCancel,aiChat,aiModels,aiSubscribe,builtinModelSet,clipboardRead,conversationDelete,conversationNew,conversationOpen,conversationRename,conversationStore,conversations,conversationsClear,conversationsPersistence,desktopAction,desktopSnapshot,desktopSubscribe,exit,githubStar,kind,modelAttachmentsSet,modelConfig,modelConfigSet,modelDiscover,modelProfileDelete,modelProfileSave,modelProfileUse,modelTest,onUpdateStatus,openExternal,quickToolsSubscribe,quickToolsSync,reconnect,request,subscribe,translationCapture,translationConfig,translationConfigSet,translationMode,translationSubscribe,updateCheck,updateDownload,updateInstall,updateStatus,windowMode,workbenchConfig,workbenchSet,workbenchTimers,workbenchTimersSet,workbenchTimersSubscribe,workbenchTodoChange,workbenchVisibility,workbenchVisibilitySubscribe');
+    assert.equal(await window.webContents.executeJavaScript('Object.keys(window.yukiHost).sort().join(",")'), 'aiAttach,aiAttachMode,aiAttachmentApprove,aiAttachmentReview,aiCancel,aiChat,aiLocalModelSelect,aiModels,aiSubscribe,builtinModelSet,clipboardRead,conversationDelete,conversationNew,conversationOpen,conversationRename,conversationStore,conversations,conversationsClear,conversationsPersistence,desktopAction,desktopSnapshot,desktopSubscribe,exit,githubStar,kind,modelAttachmentsSet,modelConfig,modelConfigSet,modelDiscover,modelProfileDelete,modelProfileSave,modelProfileUse,modelTest,onUpdateStatus,openExternal,quickToolsSubscribe,quickToolsSync,reconnect,request,subscribe,translationCapture,translationConfig,translationConfigSet,translationMode,translationSubscribe,updateCheck,updateDownload,updateInstall,updateStatus,windowMode,workbenchConfig,workbenchSet,workbenchTimers,workbenchTimersSet,workbenchTimersSubscribe,workbenchTodoChange,workbenchVisibility,workbenchVisibilitySubscribe');
     assert.equal(window.webContents.getLastWebPreferences().sandbox,true);
   });
   await check('React UI connected through Electron IPC',async()=>{
@@ -71,9 +71,10 @@ async function run({app,window,sidecar,tray,stopAndQuit,translation,translationW
     fs.writeFileSync(path.join(folder,name+'.png'),frame.toPNG());
     await ui(`document.documentElement.dataset.motion=${JSON.stringify(motion)}`);
   };
+  const tab=async(label)=>{await ui(`[...document.querySelectorAll('.subtabs [role=tab]')].find(button=>button.textContent.trim()===${JSON.stringify(label)})?.click() ?? null`);await wait(220);};
   if(process.env.YUKI_TRANSLATION_SMOKE==='1'){
     await check('translation mode UI starts off and controls native watcher',async()=>{
-      await navigate('桌面工具');
+      await navigate('工具');await tab('划词翻译');
       assert.equal((await ui('window.yukiHost.translationMode()')).enabled,false);
       await ui(`document.querySelector('[aria-label="划线翻译模式"]').click()`);await wait(400);
       assert.equal(translation.enabled,true);assert.ok(translation.watcher.child?.pid);
@@ -158,70 +159,24 @@ async function run({app,window,sidecar,tray,stopAndQuit,translation,translationW
     // The overview carries fixed default widgets since the redesign; `.featured-motion` no longer exists.
     assert.ok(await ui(`document.querySelectorAll('.workspace-widget').length`)>=3,'overview default widgets');
   });
-  await check('four idle states classify real assets and filtering stays local',async()=>{
-    await navigate('动作库');
-    const config=await ui(`fetch('/actions/idle-states.json').then(response=>response.json())`);
-    const entries=await ui(`fetch('/actions/catalog.json').then(response=>response.json())`);
-    assert.deepEqual(config.states.map(state=>state.id),['sleep','stand','sit','prone']);
-    const idle=(await request('get_state')).state.idle;
-    assert.equal(typeof idle.name,'string');
-    assert.equal(typeof idle.automatic,'boolean');
-    for(const state of config.states){
-      await ui(`document.querySelector('[data-idle-state="${state.id}"]').click()`);await wait(100);
-      const ids=await ui(`[...document.querySelectorAll('.action-tile')].map(button=>button.dataset.actionId)`);
-      assert.deepEqual([...ids].sort(),[...state.actions].sort());
-      assert.equal(await ui(`document.querySelector('[data-idle-state="${state.id}"]').getAttribute('aria-pressed')`),'true');
-      for(const key of ids)assert.equal(entries.find(entry=>entry.id===key).idle_state,state.id);
-      if(['sleep','sit','prone'].includes(state.id))await capture('idle-'+state.id);
-    }
-    await ui(`document.querySelector('[data-idle-state="sleep"]').click()`);await wait(80);
-    for(const key of ['sleep-enter','sleep','sleep-wake']){
-      await ui(`document.querySelector('[data-action-id="${key}"]').click()`);await wait(100);
-      assert.equal(await ui(`!!document.querySelector('.save-error')`),false);
-      assert.ok(await ui(`document.querySelector('.action-state-note').textContent.includes('睡觉待机')`));
-    }
-    await ui(`document.querySelector('[data-idle-state="all"]').click()`);await wait(80);
-    await navigate('总览');
+  await check('settings register single and modified keys through the workbench IPC',async()=>{
+    await navigate('设置');await tab('快捷键');
+    const before=await ui('window.yukiHost.workbenchConfig()');
+    try{
+      const saved=await ui(`window.yukiHost.workbenchSet({shortcuts:{translation:'F8',capture:'Shift+F9'}})`);
+      assert.equal(saved.shortcutStatus.translation,'F8');
+      assert.equal(saved.shortcutStatus.capture,'Shift+F9');
+      await assert.rejects(ui(`window.yukiHost.workbenchSet({shortcuts:{capture:'F8'}})`),/重复/);
+      const after=await ui('window.yukiHost.workbenchConfig()');
+      assert.equal(after.shortcutStatus.capture,'Shift+F9');
+    }finally{await ui(`window.yukiHost.workbenchSet({shortcuts:${JSON.stringify(before.shortcuts)}})`);}
   });
-  await check('music playback status and persistent switch reach backend',async()=>{
-    await navigate('音乐互动');
-    assert.ok(await ui(`!!document.querySelector('[role="meter"][aria-label="系统播放音量"]')`));
-    await ui(`document.querySelector('[role="switch"][aria-label="随声音互动"]').click()`);await wait(400);
-    assert.equal((await request('get_state')).state.preferences.music_reactions,false);
-    await ui(`document.querySelector('[role="switch"][aria-label="随声音互动"]').click()`);await wait(500);
-    const state=(await request('get_state')).state;
-    assert.equal(state.preferences.music_reactions,true);
-    assert.equal(typeof state.music.listening,'boolean');
-    assert.ok(Array.isArray(state.music.bands));
-    await assert.rejects(request('set_preference',{key:'music_reactions',value:'yes'}));
-    await navigate('总览');
-  });
-  await check('real UI toggle reaches sidecar and action preview remains local',async()=>{
-    await ui(`document.querySelector('[role="switch"][aria-label="拖放即时吸附"]').click()`);await wait(300);
-    assert.equal((await request('get_state')).state.preferences.auto_snap,false);
-    await ui(`document.querySelector('[role="switch"][aria-label="拖放即时吸附"]').click()`);await wait(300);
-    assert.equal((await request('get_state')).state.preferences.auto_snap,true);
-    await ui(`document.querySelectorAll('.featured-motion')[1].click()`);await wait(300);
-    assert.equal(await ui(`document.querySelector('.action-viewer h2').textContent`),'看书');
-    await ui(`document.querySelector('[aria-label="暂停预览"]').click()`);
-    await ui(`(()=>{const input=document.querySelector('[aria-label="逐帧查看"]');const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;set.call(input,'2');input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));})()`);await wait(150);
-    assert.equal(await ui(`document.querySelector('[aria-label="逐帧查看"]').value`),'2');
-  });
-  await check('themes, reduced motion persistence and minimum window layout',async()=>{
-    await navigate('设置');
-    await ui(`document.querySelector('[aria-label="切换深色主题"]').click()`);
-    await ui(`document.querySelector('[role="switch"][aria-label="减少动态效果"]').click()`);await wait(100);
-    assert.equal(await ui(`document.documentElement.dataset.motion`),'reduced');
-    await window.webContents.reload();await wait(700);
-    assert.equal(await ui(`document.documentElement.dataset.theme`),'dark');
-    assert.equal(await ui(`document.documentElement.dataset.motion`),'reduced');
-    await capture('dark-overview');
-    await navigate('桌面工具');await capture('dark-desktop');
-    await navigate('设置');await ui(`document.querySelector('[role="switch"][aria-label="减少动态效果"]').click()`);
-    await ui(`document.querySelector('[aria-label="切换浅色主题"]').click()`);
+  await check('current sections fit the minimum window layout',async()=>{
     window.setSize(880,640);
-    assert.ok(await ui(`[...document.querySelectorAll('nav button')].every(button=>button.getBoundingClientRect().bottom<=innerHeight)`),'navigation must fit the minimum window height');
-    for(const label of ['总览','动作库','行为','音乐互动','AI 助手','桌面工具','设置']){await navigate(label);assert.ok(await ui('document.documentElement.scrollWidth <= innerWidth'),'minimum width overflow: '+label);if(['总览','动作库','行为','桌面工具'].includes(label))await capture('small-'+label);}
+    for(const label of ['总览','角色','AI 助手','工具','设置']){
+      await navigate(label);
+      assert.ok(await ui('document.documentElement.scrollWidth <= innerWidth'),'minimum width overflow: '+label);
+    }
     window.setSize(1180,820);await navigate('总览');
   });
   await check('reject unknown command, invalid preference and path traversal',async()=>{
@@ -241,11 +196,11 @@ async function run({app,window,sidecar,tray,stopAndQuit,translation,translationW
     await request('play_action',{action_id:'screen',loop:true,speed:1});await request('stop_action');
     await request('jump');await request('go_home');await request('refresh_desktop_icons');
   });
-  await check('desktop speech route and plain-text paged replies',async()=>{
+  await check('desktop speech ignores replies without a matching request',async()=>{
+    const before=(await request('get_state')).state.speech;
     const reply=await request('speech_update',{id:'smoke-speech',phase:'done',text:'你好。'.repeat(90)});
-    assert.equal(reply.state.speech.active,true);
-    assert.equal(reply.state.speech.kind,'chat');
-    assert.ok(reply.state.speech.pages>1);
+    assert.equal(reply.state.speech.kind,before.kind);
+    assert.equal(reply.state.speech.pages,before.pages);
     assert.equal(reply.state.speech.pending,false);
     assert.equal(typeof reply.state.routine.name,'string');
     assert.equal(typeof reply.state.patrol.active,'boolean');

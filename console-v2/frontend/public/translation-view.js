@@ -1,19 +1,22 @@
 'use strict';
 const $=id=>document.getElementById(id);let current,editTimer;
 function render(state){
- current=state;const loading=['loading','ocr'].includes(state.phase),error=state.phase==='error';
+ current=state;const loading=['loading','ocr'].includes(state.phase),error=state.phase==='error',waiting=state.awaitingContinuation===true;
  $('direction').textContent=state.target==='English'?'中文 → English':state.target?'外语 → 中文':'划线翻译';
  $('status').className='status'+(loading?' loading':error?' error':'');
-  $('status').textContent=state.error||(state.phase==='ocr'?'正在识别文字…':loading?'正在翻译…':'');
+  $('status').textContent=state.error||(waiting?'已保留本页原文。翻页后划选或框选句子的剩余部分。':state.phase==='ocr'?'正在识别文字…':loading?'正在翻译…':'');
   $('result').setAttribute('aria-busy',String(loading));
-  $('status').hidden=!loading&&!state.error;$('result').textContent=state.text||'';
+  $('status').hidden=!waiting&&!loading&&!state.error;$('result').textContent=state.text||'';
+  $('source').disabled=waiting;
+  $('continue').hidden=!waiting&&(!state.source||!['done','error','loading'].includes(state.phase));
+  $('continue').textContent=waiting?'取消拼接':'接下一页';
   if(document.activeElement!==$('source')&&$('source').value!==state.source)$('source').value=state.source||'';
  $('original').hidden=false;$('copy').disabled=state.phase!=='done'||!state.text;$('copy').querySelector('span').textContent='复制译文';
- $('retry').hidden=!error||!state.source;$('method').textContent=(state.method==='ocr'?'本地 OCR + Qwen':'本地 Qwen')+' · 不保存';
+ $('retry').hidden=waiting||!error||!state.source;$('method').textContent=(state.method==='ocr'?'OCR 取词':'划词取文')+' · 不保存';
 }
 window.translation.subscribe(render);window.translation.snapshot().then(state=>{if(!current)render(state);});
 async function control(name){try{await window.translation.control(name);if(name==='copy')$('copy').querySelector('span').textContent='已复制';}catch{$('status').hidden=false;$('status').textContent='操作失败，请重试';}}
-$('close').onclick=()=>control('close');$('copy').onclick=()=>control('copy');$('retry').onclick=()=>control('retry');
+$('close').onclick=()=>control('close');$('copy').onclick=()=>control('copy');$('retry').onclick=()=>control('retry');$('continue').onclick=()=>control('continue');
  $('source').addEventListener('input',event=>{
   const value=event.target.value;clearTimeout(editTimer);
   editTimer=setTimeout(()=>window.translation.edit(value).catch(()=>{ $('status').hidden=false;$('status').textContent='原文修改失败，请重试';}),450);

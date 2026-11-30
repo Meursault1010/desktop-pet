@@ -1,5 +1,6 @@
 // Windows-only selection bridge. No user text is persisted or logged.
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -12,13 +13,23 @@ using System.Windows.Forms;
 class SelectionHelper {
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X,Y; }
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
-    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window,uint flags);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window,StringBuilder name,int max);
     [DllImport("user32.dll")] static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] static extern IntPtr GetClipboardOwner();
     [DllImport("user32.dll")] static extern uint GetDoubleClickTime();
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll",SetLastError=true)] static extern bool SetWindowPos(IntPtr window,IntPtr insertAfter,int x,int y,int width,int height,uint flags);
+    [DllImport("user32.dll",SetLastError=true)] static extern IntPtr SetWindowsHookEx(int id,MouseHook callback,IntPtr module,uint thread);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook,int code,UIntPtr message,IntPtr data);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+    delegate IntPtr MouseHook(int code,UIntPtr message,IntPtr data);
+    [StructLayout(LayoutKind.Sequential)] struct MouseEvent {public Point point;public uint mouseData,flags,time;public UIntPtr extra;}
     [StructLayout(LayoutKind.Sequential)] struct Input { public uint type; public InputData data; }
     [StructLayout(LayoutKind.Explicit)] struct InputData { [FieldOffset(0)] public MouseInput mouse; [FieldOffset(0)] public KeyInput key; }
     [StructLayout(LayoutKind.Sequential)] struct MouseInput { public int x,y;public uint mouseData,flags,time;public UIntPtr extra; }
@@ -65,7 +76,8 @@ class SelectionHelper {
     }
     static void Copy(IntPtr hwnd){
         // Never inject Ctrl+C into terminals (it can interrupt a running command).
-        if(!Target(hwnd)||Terminal(hwnd)||Down(1)||Down(16)||Down(17)||Down(18)||Down(91)||Down(92)){Emit(new {text=(string)null,skipped=true});return;}
+        if(!Target(hwnd)||Terminal(hwnd)||Down(1)||Down(17)||Down(18)||Down(91)||Down(92)){Emit(new {text=(string)null,skipped=true});return;}
+        if(Down(16)){Emit(new {text=(string)null,retryable=true});return;}
         uint before=GetClipboardSequenceNumber();
         var backup=new DataObject();var original=Clipboard.GetDataObject();
         if(original!=null){
@@ -77,40 +89,97 @@ class SelectionHelper {
                 backup.SetData(format,false,data);
             }
         }
-        if(!Target(hwnd)||GetClipboardSequenceNumber()!=before)return;
+        if(!Target(hwnd)||Down(1)||Down(16)||Down(17)||Down(18)||Down(91)||Down(92)||GetClipboardSequenceNumber()!=before){Emit(new {text=(string)null,skipped=true});return;}
         var keys=new Input[4];ushort[] vk={17,67,67,17};
         for(int i=0;i<4;i++){keys[i].type=1;keys[i].data.key=new KeyInput{vk=vk[i],flags=(uint)(i>=2?2:0)};}
         if(SendInput(4,keys,Marshal.SizeOf(typeof(Input)))!=4){Emit(new {text=(string)null,skipped=true});return;}
-        for(int i=0;i<30&&GetClipboardSequenceNumber()==before&&Target(hwnd);i++)Thread.Sleep(15);
-        uint captured=GetClipboardSequenceNumber();string text=null;bool restored=false;
-        if(captured!=before&&Target(hwnd)){
-            try{if(Clipboard.ContainsText())text=Clipboard.GetText();}
+        // A reader can publish clipboard formats in multiple steps. Read the
+        // completed update instead of the first sequence change.
+        uint captured=before;int stable=0;IntPtr copyOwner=IntPtr.Zero;
+        for(int i=0;i<45&&stable<4&&Target(hwnd);i++){
+            Thread.Sleep(15);
+            uint current=GetClipboardSequenceNumber();
+            if(current!=before){
+                var owner=GetClipboardOwner();
+                if(owner==IntPtr.Zero||(copyOwner!=IntPtr.Zero&&owner!=copyOwner)){
+                    Emit(new {text=(string)null,skipped=true});return;
+                }
+                copyOwner=owner;
+            }
+            stable=current!=before&&current==captured?stable+1:0;
+            captured=current;
+        }
+        string text=null;bool restored=false;
+        if(captured!=before&&stable>=4&&Target(hwnd)){
+            try{
+                if(GetClipboardSequenceNumber()==captured&&GetClipboardOwner()==copyOwner&&Clipboard.ContainsText()){
+                    string candidate=Clipboard.GetText();
+                    if(GetClipboardSequenceNumber()==captured&&GetClipboardOwner()==copyOwner)text=candidate;
+                }
+            }
             finally{
                 // Do not replace a newer clipboard written by the user/app.
-                if(GetClipboardSequenceNumber()==captured){if(original==null)Clipboard.Clear();else Clipboard.SetDataObject(backup,true,3,30);restored=true;}
+                if(GetClipboardSequenceNumber()==captured&&GetClipboardOwner()==copyOwner){if(original==null)Clipboard.Clear();else Clipboard.SetDataObject(backup,true,3,30);restored=true;}
             }
         }
-        Emit(new {text=text,skipped=false,restored=restored});
+        Emit(new {text=text,skipped=false,restored=restored,retryable=(captured==before||restored&&String.IsNullOrWhiteSpace(text))&&Target(hwnd)});
+    }
+    static bool Moved(Point start,Point now){
+        return Math.Abs(now.X-start.X)>=3||Math.Abs(now.Y-start.Y)>=3;
+    }
+    static void RaisePopup(IntPtr hwnd,int owner){
+        uint pid;GetWindowThreadProcessId(hwnd,out pid);
+        if(pid!=(uint)owner||GetAncestor(hwnd,2)!=hwnd||!IsWindowVisible(hwnd)){Emit(new {raised=false});return;}
+        // Set the native layer without changing focus, geometry, or the
+        // window framework's pending activation and positioning messages.
+        const uint NoSize=0x1,NoMove=0x2,NoActivate=0x10,NoOwnerZOrder=0x200,NoSendChanging=0x400;
+        Emit(new {raised=SetWindowPos(hwnd,new IntPtr(-1),0,0,0,0,NoSize|NoMove|NoActivate|NoOwnerZOrder|NoSendChanging)});
     }
     static void Watch(int[] exclude){
-        bool previous=false,rightPrevious=false,middlePrevious=false;Point start=new Point(),lastRelease=new Point();IntPtr origin=IntPtr.Zero;
-        long lastTime=0;
-        var parent=Process.GetProcessById(exclude[0]);
-        while(!parent.HasExited){
-            bool down=Down(1),right=Down(2),middle=Down(4);Point now;GetCursorPos(out now);
-            if((down&&!previous)||(right&&!rightPrevious)||(middle&&!middlePrevious))
-                Emit(new {kind="pointer-down",x=now.X,y=now.Y});
-            if(down&&!previous){start=now;origin=GetForegroundWindow();}
-            if(!down&&previous){
-                long tick=DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond;
-                bool drag=Math.Abs(now.X-start.X)+Math.Abs(now.Y-start.Y)>=8;
-                bool twice=tick-lastTime<GetDoubleClickTime()&&Math.Abs(now.X-lastRelease.X)<5&&Math.Abs(now.Y-lastRelease.Y)<5;
-                uint pid;GetWindowThreadProcessId(origin,out pid);
-                if((drag||twice)&&Target(origin)&&Array.IndexOf(exclude,(int)pid)<0&&!Down(18)&&!Down(17)&&!Down(91))
-                    Emit(new {kind="selection",hwnd=origin.ToInt64().ToString(),x=now.X,y=now.Y,pid=pid});
-                lastTime=tick;lastRelease=now;
+        const uint Move=0x0200,LeftDown=0x0201,LeftUp=0x0202,RightDown=0x0204,MiddleDown=0x0207;
+        var doubleClickSize=SystemInformation.DoubleClickSize;
+        var doubleClickTime=GetDoubleClickTime();
+        bool drag=false;Point start=new Point(),lastRelease=new Point();
+        IntPtr origin=IntPtr.Zero,lastOrigin=IntPtr.Zero;uint lastTime=0;
+        var events=new Queue<object>();
+        MouseHook callback=(code,message,pointer)=>{
+            if(code==0){
+                uint kind=message.ToUInt32();
+                if(kind==LeftDown||kind==LeftUp||kind==RightDown||kind==MiddleDown||(kind==Move&&origin!=IntPtr.Zero&&!drag)){
+                    var input=(MouseEvent)Marshal.PtrToStructure(pointer,typeof(MouseEvent));Point now=input.point;
+                    if(kind==LeftDown||kind==RightDown||kind==MiddleDown)
+                        events.Enqueue(new {kind="pointer-down",x=now.X,y=now.Y});
+                    if(kind==LeftDown){
+                        var hit=WindowFromPoint(now);
+                        origin=GetAncestor(hit,2);if(origin==IntPtr.Zero)origin=hit;
+                        start=now;drag=false;
+                    }else if(kind==Move){drag=Moved(start,now);}
+                    else if(kind==LeftUp&&origin!=IntPtr.Zero){
+                        drag=drag||Moved(start,now);
+                        bool twice=lastOrigin==origin&&unchecked(input.time-lastTime)<doubleClickTime&&
+                            Math.Abs(lastRelease.X-now.X)<=doubleClickSize.Width/2&&Math.Abs(lastRelease.Y-now.Y)<=doubleClickSize.Height/2;
+                        if(drag||twice){
+                            uint pid;GetWindowThreadProcessId(origin,out pid);
+                            if(pid!=0&&Array.IndexOf(exclude,(int)pid)<0&&!Down(18)&&!Down(17)&&!Down(91))
+                                events.Enqueue(new {kind="selection",hwnd=origin.ToInt64().ToString(),x=now.X,y=now.Y,pid=pid});
+                        }
+                        lastTime=input.time;lastRelease=now;lastOrigin=drag||twice?IntPtr.Zero:origin;origin=IntPtr.Zero;
+                    }
+                }
             }
-            previous=down;rightPrevious=right;middlePrevious=middle;Thread.Sleep(20);
+            return CallNextHookEx(IntPtr.Zero,code,message,pointer);
+        };
+        using(var parent=Process.GetProcessById(exclude[0]))
+        using(var pump=new System.Windows.Forms.Timer{Interval=20}){
+            var hook=SetWindowsHookEx(14,callback,GetModuleHandle(null),0);
+            if(hook==IntPtr.Zero)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            try{
+                pump.Tick+=(sender,args)=>{
+                    if(parent.HasExited){Application.ExitThread();return;}
+                    while(events.Count>0)Emit(events.Dequeue());
+                };
+                pump.Start();Application.Run();
+            }finally{UnhookWindowsHookEx(hook);GC.KeepAlive(callback);}
         }
     }
     [STAThread] static void Main(string[] args){
@@ -118,6 +187,7 @@ class SelectionHelper {
         try{
             if(args[0]=="watch"){Watch(Array.ConvertAll(args[1].Split(','),Int32.Parse));return;}
             var hwnd=new IntPtr(Int64.Parse(args[1]));
+            if(args[0]=="raise-popup"){RaisePopup(hwnd,Int32.Parse(args[2]));return;}
             if(!Target(hwnd)){Emit(new {text=(string)null});return;}
             if(args[0]=="uia")ReadUia(hwnd,Int32.Parse(args[2]),Int32.Parse(args[3]));
             else if(args[0]=="copy")Copy(hwnd);

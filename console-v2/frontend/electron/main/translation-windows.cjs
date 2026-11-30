@@ -2,12 +2,14 @@
 const path=require('node:path');
 const {webPreferences,harden,trusted}=require('./security.cjs');
 const {popupBounds}=require('./translation.cjs');
+const {raiseSelectionPopup}=require('./selection.cjs');
 class TranslationWindows {
- constructor({BrowserWindow,screen,desktopCapturer,ipcMain,nativeImage,clipboard,translation,ocr}){
-  Object.assign(this,{BrowserWindow,screen,desktopCapturer,ipcMain,nativeImage,clipboard,translation,ocr});
+ constructor({BrowserWindow,screen,desktopCapturer,ipcMain,nativeImage,clipboard,translation,ocr,raisePopup=raiseSelectionPopup}){
+  Object.assign(this,{BrowserWindow,screen,desktopCapturer,ipcMain,nativeImage,clipboard,translation,ocr,raisePopup});
   ipcMain.handle('yuki:translation-view',event=>{this.guard(event,this.popup);return translation.snapshot();});
   ipcMain.handle('yuki:translation-edit',async(event,source)=>{
    this.guard(event,this.popup);
+   if(translation.snapshot().awaitingContinuation)return translation.snapshot();
    if(typeof source!=='string'||source.length>4000)throw Error('原文长度无效');
    const value=source.trim();
    if(!value){translation.cancel();translation.update({source:'',text:'',error:'',target:'',phase:'idle'});return translation.snapshot();}
@@ -32,31 +34,52 @@ class TranslationWindows {
     // setBounds makes a move incapable of changing the popup's size.
     if(typeof this.popup.setBounds==='function')this.popup.setBounds({x,y,width:bounds.width,height:bounds.height});
     else this.popup.setPosition(x,y);
-    this.popupSize={width:bounds.width,height:bounds.height};
    }
    else{const width=Math.round(Math.max(320,Math.min(bounds.width+dx,area.x+area.width-bounds.x))),height=Math.round(Math.max(240,Math.min(bounds.height+dy,area.y+area.height-bounds.y)));this.popup.setSize(width,height);this.popupSize={width,height};}
   });
   ipcMain.handle('yuki:translation-control',async(event,name)=>{
    this.guard(event,this.popup);
    if(name==='close'){this.dismiss();return;}
+   if(name==='continue'){
+    const {awaitingContinuation,phase}=translation.snapshot();
+    translation.setContinuation(!awaitingContinuation);
+    if(awaitingContinuation&&phase==='idle')void translation.retry();
+    return;
+   }
    if(name==='copy'){const state=translation.snapshot();if(state.phase!=='done'||!state.text)throw Error('翻译尚未完成');await clipboard.writeText(state.text);return;}
    if(name==='retry'){void translation.retry();return;}
    throw Error('未知翻译操作');
   });
-  ipcMain.handle('yuki:capture-image',event=>{this.guard(event,this.overlay);return {image:this.captureImage.toDataURL(),width:this.captureSize.width,height:this.captureSize.height};});
+  ipcMain.handle('yuki:capture-image',event=>{this.guard(event,this.overlay);return {image:this.captureImage.toDataURL(),...this.captureImage.getSize()};});
   ipcMain.handle('yuki:capture-region',async(event,region)=>{
    this.guard(event,this.overlay);
-   if(region===null){this.closeOverlay();return;}
+   if(region===null){this.closeOverlay();if(translation.snapshot().awaitingContinuation)this.restorePopup();return;}
    if(!region||Object.keys(region).sort().join(',')!=='height,width,x,y'||!Object.values(region).every(Number.isFinite))throw Error('框选区域无效');
-   const {x,y,width,height}=region;
-   if(x<0||y<0||width<5||height<5||x+width>this.captureSize.width+1||y+height>this.captureSize.height+1)throw Error('请框选屏幕内的文字区域');
-   const size=this.captureImage.getSize();const sx=size.width/this.captureSize.width,sy=size.height/this.captureSize.height;
-   const image=this.captureImage.crop({x:Math.floor(x*sx),y:Math.floor(y*sy),width:Math.max(1,Math.min(size.width-Math.floor(x*sx),Math.round(width*sx))),height:Math.max(1,Math.min(size.height-Math.floor(y*sy),Math.round(height*sy)))});
-   const point={x:this.captureDisplay.bounds.x+x+width,y:this.captureDisplay.bounds.y+y+height};
+   const {x,y,width,height}=region,viewport=this.overlay.getContentBounds();
+   if(x<0||y<0||width<5||height<5||x+width>viewport.width+1||y+height>viewport.height+1)throw Error('请框选屏幕内的文字区域');
+   // The preview stretches to the overlay viewport. Windows can size that
+   // viewport to the work area even when the capture covers the entire display.
+   const size=this.captureImage.getSize(),sx=size.width/viewport.width,sy=size.height/viewport.height;
+   let image=this.captureImage.crop({x:Math.floor(x*sx),y:Math.floor(y*sy),width:Math.max(1,Math.min(size.width-Math.floor(x*sx),Math.round(width*sx))),height:Math.max(1,Math.min(size.height-Math.floor(y*sy),Math.round(height*sy)))});
+   const pixels=image.getSize(),scale=Math.min(3,108/pixels.height,1600/pixels.width);
+   if(scale>1)image=image.resize({width:Math.round(pixels.width*scale),height:Math.round(pixels.height*scale),quality:'best'});
+   const point={x:viewport.x+x+width,y:viewport.y+y+height};
    this.closeOverlay();const generation=++this.captureGeneration,translationGeneration=translation.generation;
-   translation.update({source:'',text:'',error:'',method:'ocr',phase:'ocr',target:''});this.show(point);
-   try{const result=await ocr.recognize(image.toPNG());if(generation===this.captureGeneration&&translationGeneration===translation.generation&&translation.enabled)await translation.translate(result.text,point,'ocr');}
-   catch(error){if(generation===this.captureGeneration&&translationGeneration===translation.generation&&translation.enabled)translation.update({phase:'error',error:String(error.message||error).slice(0,300)});}
+   const waiting=translation.snapshot().awaitingContinuation;
+   const current=()=>generation===this.captureGeneration&&translationGeneration===translation.generation&&translation.enabled;
+   try{
+    if(waiting)translation.update({error:'正在识别下一页文字…'});
+    else{translation.update({source:'',text:'',error:'',method:'ocr',phase:'ocr',target:''});await this.show(point);}
+    if(!current())return;
+    const result=await ocr.recognize(image.toPNG(),{screenText:true});
+    if(!current())return;
+    await translation.acceptSelection({text:result.text,...point},'ocr');
+    if(translation.snapshot().awaitingContinuation)this.restorePopup();
+   }catch(error){
+    if(!current())return;
+    translation.update({...(waiting?{}:{phase:'error'}),error:String(error.message||error).slice(0,300)});
+    if(waiting)this.restorePopup();
+   }
   });
   this.captureGeneration=0;
   this.popupSize={width:420,height:360};
@@ -66,36 +89,64 @@ class TranslationWindows {
  guard(event,window){if(!trusted(event,window))throw Error('拒绝未知页面的翻译请求');}
  async createPopup(){
   if(this.popup&&!this.popup.isDestroyed()){await this.popupReady;return;}
-  this.popup=new this.BrowserWindow({...this.popupSize,minWidth:320,minHeight:240,show:false,frame:false,resizable:true,movable:true,maximizable:false,fullscreenable:false,alwaysOnTop:true,skipTaskbar:true,backgroundColor:'#f7fbff',webPreferences:webPreferences(path.join(__dirname,'../preload/translation.cjs'))});
-  this.popup.on('resize',()=>{if(this.popup&&!this.popup.isDestroyed()){const [width,height]=this.popup.getSize();this.popupSize={width,height};}});
-  harden(this.popup);this.popup.setMenuBarVisibility(false);this.popup.on('closed',()=>{this.popup=null;});
-  this.popupReady=this.popup.loadURL('yuki://app/translation.html');await this.popupReady;
+  this.popup=new this.BrowserWindow({...this.popupSize,minWidth:320,minHeight:240,show:false,frame:false,resizable:true,movable:true,maximizable:false,fullscreenable:false,skipTaskbar:true,backgroundColor:'#f7fbff',webPreferences:{...webPreferences(path.join(__dirname,'../preload/translation.cjs')),backgroundThrottling:false}});
+  // Only remember a user resize. Programmatic positioning can round the size
+  // at fractional display scaling, which would grow the popup on every show.
+  this.popup.on('will-resize',(_event,{width,height})=>{this.popupSize={width,height};});
+  const popup=this.popup;
+  harden(popup);popup.setMenuBarVisibility(false);
+  popup.on('closed',()=>{if(this.popup===popup)this.popup=null;});
+  popup.webContents.on('render-process-gone',()=>{if(!popup.isDestroyed())popup.destroy();});
+  this.popupReady=popup.loadURL('yuki://app/translation.html').catch(error=>{
+   if(!popup.isDestroyed())popup.destroy();
+   throw error;
+  });
+  await this.popupReady;
  }
  async show(point){
   const generation=this.translation.generation;
-  await this.createPopup();if(!this.translation.enabled||generation!==this.translation.generation)return;
+  try{await this.createPopup();}catch(error){
+   if(!this.translation.enabled||generation!==this.translation.generation)return;
+   await this.createPopup();
+  }
+  if(!this.translation.enabled||generation!==this.translation.generation||!this.popup||this.popup.isDestroyed())return;
   const logical=this.screen.screenToDipPoint({x:Math.round(point.x),y:Math.round(point.y)});
   // OCR points already use Electron's device independent coordinates.
   const at=this.translation.state.method==='ocr'?point:logical;
   const area=this.screen.getDisplayNearestPoint(at).workArea;
-  this.popup.setBounds(popupBounds(at,area,this.popupSize));this.popup.showInactive();this.update(this.translation.snapshot());
+  this.popup.setBounds(popupBounds(at,area,this.popupSize));
+  this.restorePopup();
+  this.update(this.translation.snapshot());
+ }
+ restorePopup(){
+  const popup=this.popup;
+  if(!popup||popup.isDestroyed())return;
+  popup.showInactive();
+  // Assign the topmost level after mapping the window. Raising an inactive
+  // window within its current level can leave it below the reader on Windows.
+  popup.setAlwaysOnTop(true,'floating');
+  if(process.platform==='win32')void this.raisePopup(popup.getNativeWindowHandle()).catch(()=>{});
  }
  update(state){if(this.popup&&!this.popup.isDestroyed())this.popup.webContents.send('yuki:translation-result',state);}
  dismissOutside(point){
   const popup=this.popup;
-  if(!popup||popup.isDestroyed()||!popup.isVisible()||this.gesture||this.translation.snapshot().phase!=='done')return;
+  if(!popup||popup.isDestroyed()||!popup.isVisible()||this.gesture)return;
+  const state=this.translation.snapshot();
+  if(!['done','error'].includes(state.phase)||state.awaitingContinuation)return;
   const {x,y}=this.screen.screenToDipPoint(point);
   const bounds=popup.getBounds();
   if(x<bounds.x||y<bounds.y||x>=bounds.x+bounds.width||y>=bounds.y+bounds.height)this.dismiss();
  }
- dismiss(){this.captureGeneration++;this.gesture=null;this.translation.cancel();this.popup?.hide();}
+ dismiss(){this.captureGeneration++;this.gesture=null;this.translation.cancel();this.translation.setContinuation?.(false);this.popup?.hide();}
  closeOverlay(){this.overlay?.destroy();this.overlay=null;this.captureImage=null;}
  async capture(){
   if(!this.translation.enabled)throw Error('请先开启划线翻译模式');
   if(this.overlay||this.capturing)return;
   this.capturing=true;
+  const waiting=this.translation.snapshot().awaitingContinuation;
   try{
-   this.dismiss();this.closeOverlay();
+   if(waiting)this.popup?.hide();else this.dismiss();
+   this.closeOverlay();
    const generation=this.captureGeneration;
    await new Promise(resolve=>setTimeout(resolve,100));
    const display=this.screen.getDisplayNearestPoint(this.screen.getCursorScreenPoint());
@@ -103,10 +154,14 @@ class TranslationWindows {
    const source=sources.find(item=>item.display_id===String(display.id));
    if(generation!==this.captureGeneration||!this.translation.enabled)return;
    if(!source||source.thumbnail.isEmpty())throw Error('无法截取当前屏幕，请检查屏幕捕获权限');
-   this.captureImage=source.thumbnail;this.captureDisplay=display;this.captureSize=display.size;
+   this.captureImage=source.thumbnail;
    this.overlay=new this.BrowserWindow({...display.bounds,show:false,frame:false,resizable:false,alwaysOnTop:true,skipTaskbar:true,backgroundColor:'#102334',webPreferences:webPreferences(path.join(__dirname,'../preload/capture.cjs'))});
    harden(this.overlay);this.overlay.setMenuBarVisibility(false);this.overlay.on('closed',()=>{this.overlay=null;});
    const overlay=this.overlay;await overlay.loadURL('yuki://app/capture.html');if(!overlay.isDestroyed()&&generation===this.captureGeneration&&this.translation.enabled){overlay.show();overlay.focus();}
+  }catch(error){
+   this.closeOverlay();
+   if(waiting&&this.translation.snapshot().awaitingContinuation)this.restorePopup();
+   throw error;
   }finally{this.capturing=false;}
  }
  stop(){this.translation.watcher?.off('pointer-down',this.onPointerDown);this.captureGeneration++;this.closeOverlay();this.popup?.destroy();this.popup=null;}

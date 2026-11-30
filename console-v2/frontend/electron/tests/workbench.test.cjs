@@ -7,7 +7,7 @@ const {validate}=require('../shared/protocol.cjs');
 test('workbench config persists allowed appearance and memory without exposing arbitrary fields',()=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'yuki-workbench-'));
  try{const file=path.join(dir,'workbench.json'),c=new WorkbenchConfig(file);
- c.write(c.validate({theme:'dark',memory:'喜欢茉莉花茶',shortcuts:{console:'Control+Alt+J'}}));
+ c.write(c.validate({theme:'dark',memory:'喜欢茉莉花茶',shortcuts:{console:'CommandOrControl+Alt+J'}}));
  assert.equal(new WorkbenchConfig(file).snapshot().memory,'喜欢茉莉花茶');
  assert.equal(c.value.shortcuts.console,'Control+Alt+J');
  assert.throws(()=>c.validate({theme:'wrong'}));assert.throws(()=>c.validate({memory:'x'.repeat(6001)}));
@@ -26,6 +26,21 @@ test('UI, corner placement and temporary focus use bounded sidecar commands',()=
  assert.doesNotThrow(()=>validate('go_corner',{}));assert.throws(()=>validate('go_corner',{x:10}));
  assert.doesNotThrow(()=>validate('configure_ui',{theme:'mist',bubble:'light',reduced:true,translation:false}));
  assert.throws(()=>validate('configure_ui',{theme:'mist',bubble:'light',reduced:true,translation:'false'}));
+});
+test('global shortcut preferences accept function keys and combinations without Ctrl or Alt',()=>{
+ const config=new WorkbenchConfig('');
+ const saved=config.validate({shortcuts:{console:'F8',visibility:'Shift+F9'}});
+ assert.equal(saved.shortcuts.console,'F8');
+ assert.equal(saved.shortcuts.visibility,'Shift+F9');
+ assert.equal(saved.shortcuts.translation,'Control+Alt+T');
+ for(const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'){
+  assert.equal(config.validate({shortcuts:{console:letter}}).shortcuts.console,letter);
+ }
+ assert.throws(()=>config.validate({shortcuts:{console:'A',capture:'a'}}),/重复/);
+ assert.throws(()=>config.validate({shortcuts:{console:'1'}}),/单键/);
+ assert.throws(()=>config.validate({shortcuts:{console:'F12'}}),/Windows/);
+ assert.throws(()=>config.validate({shortcuts:{console:'Shift'}}),/有效/);
+ assert.throws(()=>config.validate({shortcuts:{console:'Alt+Ctrl+F8',capture:'Control+Alt+f8'}}),/重复/);
 });
 test('companion preferences and window commands stay bounded',()=>{
  for(const key of ['focus_companion','focus_click_through','autonomous_windows','relationship_memory'])

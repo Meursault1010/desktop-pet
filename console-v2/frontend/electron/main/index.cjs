@@ -82,11 +82,33 @@ let desktopServices,modelConfig,workbenchConfig,quickTools,conversations;
 let updater;
 let registeredShortcuts={};
 function shortcutAction(id){return {console:showConsole,visibility:()=>void sidecar.request('toggle_visibility',{}).catch(log),translation:()=>{try{translationMode(!translation.enabled);}catch(e){translation.update({error:String(e.message||e)});}},capture:()=>void startTranslationCapture()}[id];}
-function installShortcuts(next){
- const previous={...registeredShortcuts};for(const key of Object.values(previous))globalShortcut.unregister(key);
- const installed=[];
- try{for(const [id,key] of Object.entries(next)){if(!globalShortcut.register(key,shortcutAction(id)))throw Error('快捷键 '+key+' 已被占用或无效');installed.push(key);}registeredShortcuts={...next};}
- catch(e){for(const key of installed)globalShortcut.unregister(key);registeredShortcuts={};for(const [id,key] of Object.entries(previous))if(globalShortcut.register(key,shortcutAction(id)))registeredShortcuts[id]=key;throw e;}
+function installShortcuts(next,{allowConflicts=false,previousConfig={}}={}){
+ const changed=Object.entries(next).filter(([id,key])=>key!==previousConfig[id]);
+ const previous={};
+ for(const [id] of changed){
+   const key=registeredShortcuts[id];
+   if(!key)continue;
+   previous[id]=key;
+   globalShortcut.unregister(key);
+   delete registeredShortcuts[id];
+ }
+ const installed={};
+ try{
+   for(const [id,key] of changed){
+     try{
+       if(!globalShortcut.register(key,shortcutAction(id)))throw Error('快捷键 '+key+' 已被占用或无效');
+       installed[id]=key;
+     }catch(error){
+       if(!allowConflicts)throw error;
+       log(error);
+     }
+   }
+   Object.assign(registeredShortcuts,installed);
+ }catch(e){
+   for(const key of Object.values(installed))globalShortcut.unregister(key);
+   for(const [id,key] of Object.entries(previous))if(globalShortcut.register(key,shortcutAction(id)))registeredShortcuts[id]=key;
+   throw e;
+ }
 }
 async function syncWorkbench(){const c=workbenchConfig.snapshot();assistant.workbenchContext=c.persona+String.fromCharCode(10)+c.memory;if(sidecar?.ready)await sidecar.request('configure_ui',{theme:c.theme,bubble:c.bubble,reduced:c.reduced,translation:!!translation?.enabled}).catch(log);}
 let translation,translationWindows,translationTrayEnabled=false;
@@ -171,7 +193,7 @@ function configureIpc(){
     throw new Error('无效的 GitHub 加星操作');
   });
   ipcMain.handle('yuki:workbench-config',event=>{guard(event);return {...workbenchConfig.snapshot(),shortcutStatus:{...registeredShortcuts}};});
-  ipcMain.handle('yuki:workbench-set',async(event,input)=>{guard(event);const next=workbenchConfig.validate(input),previous=workbenchConfig.snapshot();if(input.shortcuts)installShortcuts(next.shortcuts);try{workbenchConfig.write(next);}catch(e){if(input.shortcuts)installShortcuts(previous.shortcuts);throw e;}await syncWorkbench();refreshTray();return {...workbenchConfig.snapshot(),shortcutStatus:{...registeredShortcuts}};});
+  ipcMain.handle('yuki:workbench-set',async(event,input)=>{guard(event);const next=workbenchConfig.validate(input),previous=workbenchConfig.snapshot();if(input.shortcuts)installShortcuts(next.shortcuts,{previousConfig:previous.shortcuts});try{workbenchConfig.write(next);}catch(e){if(input.shortcuts)installShortcuts(previous.shortcuts,{previousConfig:next.shortcuts,allowConflicts:true});throw e;}await syncWorkbench();refreshTray();return {...workbenchConfig.snapshot(),shortcutStatus:{...registeredShortcuts}};});
   ipcMain.handle('yuki:window-mode',(event,wide,animate=false)=>{guard(event);if(typeof wide!=='boolean'||typeof animate!=='boolean')throw Error('窗口模式无效');return require('./workbench-window.cjs').setWindowMode(window,screen,wide,animate);});
   ipcMain.handle('yuki:workbench-visibility',event=>{guard(event);return workbenchVisible();});
   ipcMain.handle('yuki:translation-mode',(event,value)=>{guard(event);return value===undefined?translation.snapshot():translationMode(value);});
@@ -447,7 +469,12 @@ else {
     const {LocalOCR}=require('./ocr.cjs');
     translation=new Translation({config:modelConfig,exclude:()=>sidecar.child?[sidecar.child.pid]:[],
       suppressClipboard:ms=>{desktopServices.clipboardSuppressedUntil=Date.now()+ms;},
-      display:point=>{void translationWindows.show(point).catch(()=>translation.update({phase:'error',error:'无法打开翻译浮窗，请重启 Yuki。'}));},
+      display:point=>{
+        const generation=translation.generation;
+        void translationWindows.show(point).catch(()=>{
+          if(generation===translation.generation)translation.update({phase:'error',error:'无法打开翻译浮窗，请重启 Yuki。'});
+        });
+      },
       changed:value=>{send('yuki:translation-state',value);translationWindows?.update(value);if(value.enabled!==translationTrayEnabled){translationTrayEnabled=value.enabled;refreshTray();}if(!value.enabled){translationWindows?.dismiss();translationWindows?.closeOverlay();}}});
     translationWindows=new TranslationWindows({BrowserWindow,screen,desktopCapturer,ipcMain,nativeImage,clipboard,translation,ocr:new LocalOCR()});
     sidecar.on('message',message=>{if('frame' in message)return;send('yuki:message',message);
@@ -469,7 +496,7 @@ else {
     await sidecar.start();
     startFallback=setTimeout(markStarted,20000);
     desktopServices.start();
-    try{installShortcuts(workbenchConfig.value.shortcuts);}catch(e){log(e);translation.update({error:e.message});}
+    installShortcuts(workbenchConfig.value.shortcuts,{allowConflicts:true});
     await syncWorkbench();
     void updater.start(updateReadyFile).catch(error=>log('初始化 Yuki 更新：'+error.message));
     if(smoke)await require(process.env.YUKI_WORKBENCH_SMOKE==='1'?'./workbench-smoke.cjs':process.env.YUKI_AI_SMOKE==='1'?'./ai-smoke.cjs':process.env.YUKI_TIMERS_SMOKE==='1'?'./timers-smoke.cjs':'./smoke.cjs').run({app,window,sidecar,tray,stopAndQuit,log,translation,translationWindows,quickTools,timers,desktopReminders,notifyWindow:()=>notificationWindow});

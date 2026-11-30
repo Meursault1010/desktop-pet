@@ -57,19 +57,21 @@ class Assistant {
     this.configurationRevision++;
   }
   headers(){return this.apiKey?{Authorization:'Bearer '+this.apiKey}:{};}
-  async models(){
+  async models(signal){
     const revision=this.configurationRevision,requestedEndpoint=this.endpoint;
     const localDefault=!this.connectionConfigured&&!this.apiKey&&[ENDPOINT,'http://127.0.0.1:1234/v1'].includes(requestedEndpoint);
     await this.ensureReady?.(requestedEndpoint);
+    signal?.throwIfAborted();
     let response,connectedEndpoint=requestedEndpoint;
     for(const endpoint of [...new Set(localDefault?[requestedEndpoint,ENDPOINT,'http://127.0.0.1:1234/v1']:[requestedEndpoint])]){
       if(revision!==this.configurationRevision)break;
       try{
         const headers=modelListHeaders(endpoint,this.apiKey);
-        response=await this.fetch(endpoint+'/models',{headers,signal:AbortSignal.timeout(8000),redirect:'error'});
+        const timeout=AbortSignal.timeout(8000);
+        response=await this.fetch(endpoint+'/models',{headers,signal:signal?AbortSignal.any([signal,timeout]):timeout,redirect:'error'});
         connectedEndpoint=endpoint;
         break;
-      }catch{}
+      }catch{signal?.throwIfAborted();}
     }
     if(revision!==this.configurationRevision)throw Error('模型服务已更改，请重新连接');
     if(!response)throw new Error('未连接模型服务，请检查 AI 助手中的模型服务设置，并确认服务已经启动。');
@@ -141,6 +143,7 @@ class Assistant {
     let raw='',reasoning=false,answer='',truncated=false;
     try{
       await this.ensureReady?.(this.endpoint);
+      controller.signal.throwIfAborted();
       const system=[this.systemPrompt+(this.systemPrompt===PERSONA&&this.workbenchContext?String.fromCharCode(10)+'用户补充人设与记忆：'+this.workbenchContext:'')+(this.systemPrompt===PERSONA?'\n'+routineContext():'')].filter(Boolean).join('\n\n');
       if(hasAttachments&&remote&&(!this.allowRemoteAttachments||approval?.endpoint!==this.endpoint||this.attachmentFingerprint(approval.ids)!==approval.fingerprint))throw new Error('云端附件授权或内容已变化，已取消发送。请重新检查后再试。');
       const response=await this.fetch(this.endpoint+'/chat/completions',{

@@ -36,7 +36,40 @@ export function GeneralSettings({pet,work,buttonHints,onButtonHintsChange,onRese
   </SortableGroup>;
 }
 export function ThemeSettings({appearance,onChange}:{appearance:Appearance;onChange:(a:Appearance)=>void}){return <section className="content-section"><h2>主题与动态</h2><SortableGroup scope="theme-entries"><div key="themes" className="theme-gallery">{(['light','mist','dark'] as const).map((t,i)=><button key={t} className={appearance.theme===t?'selected':''} aria-pressed={appearance.theme===t} onClick={()=>onChange({...appearance,theme:t})}><span className={'theme-swatch '+t}><i/><b/><em/></span><strong>{['雪白','银雾','星夜'][i]}{appearance.theme===t&&<Check size={14}/>}</strong><small>{['明亮清晰','柔和银蓝','低亮灰蓝'][i]}</small></button>)}</div><Toggle key="减少动态" label="减少动态" description="关闭环境动态，简化过渡；同时遵循系统设置" checked={appearance.reduced} onChange={v=>onChange({...appearance,reduced:v})}/><Toggle key="舒缓节奏" label="舒缓节奏" description="放慢界面过渡，不改变桌宠动作速度" checked={appearance.slow} onChange={v=>onChange({...appearance,slow:v})}/></SortableGroup></section>;}
-export function ShortcutSettings(){const [config,setConfig]=useState<Record<string,string>>({}),[message,setMessage]=useState('');useEffect(()=>{void host?.workbenchConfig?.().then(c=>{setConfig(c.shortcuts||{});if(c.shortcutStatus&&Object.keys(c.shortcutStatus).length<4)setMessage('部分快捷键被其他应用占用，请修改组合后重新注册。');}).catch(e=>setMessage(String(e)));},[]);return <section className="content-section"><h2>快捷键</h2><p className="muted">修改全局快捷键，冲突时保留原组合。</p><SortableGroup scope="shortcut-entries">{Object.entries({console:'打开工作台',visibility:'显示 / 隐藏雪',translation:'划词翻译',capture:'OCR 框选'}).map(([id,name])=><label className="setting-row" key={id}><span><strong>{name}</strong><small>按下新组合，需包含 Ctrl 或 Alt</small></span><input aria-label={name+'快捷键'} value={config[id]||''} placeholder="尚未设置" readOnly disabled={!host?.workbenchSet} onKeyDown={async e=>{if(e.key==='Tab')return;e.preventDefault();if(e.repeat||e.nativeEvent.isComposing||['Control','Alt','Shift','Meta'].includes(e.key))return;const key=e.code.startsWith('Key')?e.code.slice(3):e.code.startsWith('Digit')?e.code.slice(5):e.key;const value=[e.ctrlKey?'Control':'',e.altKey?'Alt':'',e.shiftKey?'Shift':'',e.metaKey?'Super':'',key].filter(Boolean).join('+');try{const c=await host?.workbenchSet?.({shortcuts:{...config,[id]:value}});setConfig(c?.shortcuts||config);setMessage('快捷键已注册');}catch(err){setMessage(String(err));}}}/></label>)}</SortableGroup><p role="status" className="muted">{message||'中文输入法合成期间 Enter 不发送聊天。'}</p></section>;}
+export function ShortcutSettings(){
+ const [config,setConfig]=useState<Record<string,string>>({});
+ const [message,setMessage]=useState('');
+ useEffect(()=>{
+  void host?.workbenchConfig?.().then(c=>{
+   setConfig(c.shortcuts);
+   if(c.shortcutStatus&&Object.keys(c.shortcutStatus).length<4)setMessage('部分快捷键注册失败，请检查冲突或换一个按键。');
+  }).catch(e=>setMessage(String(e)));
+ },[]);
+ return <section className="content-section">
+  <h2>快捷键</h2>
+  <p className="muted">支持单按字母、功能键或使用组合键。单字母是全局快捷键，输入该字母时也会触发。冲突时保留原快捷键。</p>
+  <SortableGroup scope="shortcut-entries">
+   {Object.entries({console:'打开工作台',visibility:'显示 / 隐藏雪',translation:'划词翻译',capture:'OCR 框选'}).map(([id,name])=>
+    <label className="setting-row" key={id}>
+     <span><strong>{name}</strong><small>选中后按下新的快捷键</small></span>
+     <input aria-label={name+'快捷键'} value={config[id]||''} placeholder="尚未设置" readOnly disabled={!host?.workbenchSet}
+      onKeyDown={async e=>{
+       if(e.key==='Tab'||e.nativeEvent.isComposing)return;
+       e.preventDefault();
+       if(e.repeat||['Control','Alt','Shift','Meta'].includes(e.key))return;
+       const key=e.code.startsWith('Key')?e.code.slice(3):e.code.startsWith('Digit')?e.code.slice(5):e.key;
+       const value=[e.ctrlKey?'Control':'',e.altKey?'Alt':'',e.shiftKey?'Shift':'',e.metaKey?'Super':'',key].filter(Boolean).join('+');
+       try{
+        const c=await host?.workbenchSet?.({shortcuts:{[id]:value}});
+        if(c)setConfig(c.shortcuts);
+        setMessage(name+'快捷键已注册');
+       }catch(err){setMessage(String(err));}
+      }}/>
+    </label>)}
+  </SortableGroup>
+  <p role="status" className="muted">{message}</p>
+ </section>;
+}
 export function MemorySettings(){const [persona,setPersona]=useState(''),[memory,setMemory]=useState(''),[message,setMessage]=useState('');useEffect(()=>{void host?.workbenchConfig?.().then(c=>{setPersona(c.persona||'');setMemory(c.memory||'');}).catch(e=>setMessage(String(e)));},[]);return <section className="content-section"><h2>雪的人设与长期记忆</h2><p className="muted">只保存你明确写下的内容，不自动记录剪贴板与使用轨迹。下一轮聊天生效；云端模式也会发送这些内容。</p><form className="settings-form" onSubmit={async e=>{e.preventDefault();try{await host?.workbenchSet?.({persona,memory});setMessage('人设与记忆已保存，下一轮对话生效');}catch(err){setMessage(String(err));}}}><SortableGroup scope="memory-entries"><label key="persona">补充人设<textarea value={persona} maxLength={3000} onChange={e=>setPersona(e.target.value)} placeholder="温柔、有自己的小想法，保持自然交流…"/></label><label key="memory">需要长期记住的事<textarea value={memory} maxLength={6000} onChange={e=>setMemory(e.target.value)} placeholder="写下称呼、偏好或约定。"/></label></SortableGroup><button className="button primary" disabled={!host?.workbenchSet}>保存人设与记忆</button><p role="status" className="muted">{message}</p></form></section>;}
 export function BubbleSettings(){const [style,setStyle]=useState('mist'),[message,setMessage]=useState('');useEffect(()=>{void host?.workbenchConfig?.().then(c=>setStyle(c.bubble||'mist')).catch(e=>setMessage(String(e)));},[]);return <section className="content-section"><h2>交谈气泡</h2><div className={'bubble-sample '+style}>你忙你的，我就在这里。</div><div className="segmented">{['light','mist','dark'].map((v,i)=><button key={v} className={style===v?'selected':''} aria-pressed={style===v} disabled={!host?.workbenchSet} onClick={async()=>{try{await host?.workbenchSet?.({bubble:v as 'light'|'mist'|'dark'});setStyle(v);setMessage('已应用到桌面聊天气泡');}catch(e){setMessage(String(e));}}}>{['雪白','冰蓝','星夜'][i]}</button>)}</div>{message&&<p className="muted">{message}</p>}</section>;}
 

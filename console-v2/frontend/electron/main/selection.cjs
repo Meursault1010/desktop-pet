@@ -1,6 +1,7 @@
 'use strict';
 const {spawn}=require('node:child_process');
 const {EventEmitter}=require('node:events');
+const {setTimeout:delay}=require('node:timers/promises');
 const path=require('node:path');
 const fs=require('node:fs');
 function executable(){
@@ -20,8 +21,13 @@ function query(exe,args,timeout=1200){
   child.on('close',()=>{try{finish(null,JSON.parse(output.trim()));}catch{finish(Error('unavailable'));}});
  });
 }
+async function raiseSelectionPopup(nativeHandle){
+ const hwnd=nativeHandle.length===8?nativeHandle.readBigUInt64LE():nativeHandle.readUInt32LE();
+ const result=await query(executable(),['raise-popup',String(hwnd),String(process.pid)]);
+ return result.raised===true;
+}
 class SelectionWatcher extends EventEmitter {
- constructor({exclude=()=>[],suppressClipboard=()=>{},launch=spawn,read=query,getExecutable=executable}={}){super();Object.assign(this,{exclude,suppressClipboard,launch,read,getExecutable});this.generation=0;this.cooldown=new Map();}
+ constructor({exclude=()=>[],suppressClipboard=()=>{},launch=spawn,read=query,getExecutable=executable}={}){super();Object.assign(this,{exclude,suppressClipboard,launch,read,getExecutable});this.generation=0;}
  start(){
   if(this.child)return;const exe=this.getExecutable(),generation=++this.generation;
   this.child=this.launch(exe,['watch',[process.pid,...this.exclude()].join(',')],{windowsHide:true,stdio:['ignore','pipe','ignore']});
@@ -30,30 +36,41 @@ class SelectionWatcher extends EventEmitter {
    const lines=pending.split('\n');pending=lines.pop();for(const line of lines){try{
     const event=JSON.parse(line);
     if(generation!==this.generation||!Number.isFinite(event.x)||!Number.isFinite(event.y))continue;
-    if(event.kind==='pointer-down')this.emit('pointer-down',{x:event.x,y:event.y});
+    if(event.kind==='pointer-down'){
+     this.ticket=(this.ticket||0)+1;
+     this.queued=null;
+     this.emit('pointer-down',{x:event.x,y:event.y});
+    }
     else if(event.kind==='selection'&&/^\d{1,20}$/.test(event.hwnd))void this.capture(exe,event,generation);
    }catch{}}
   });
-  this.child.once('error',()=>{this.child=null;this.emit('unavailable');});
-  this.child.once('exit',()=>{if(generation===this.generation){this.child=null;this.emit('unavailable');}});
+  const child=this.child;
+  const unavailable=()=>{if(generation===this.generation&&this.child===child){this.child=null;this.emit('unavailable');}};
+  child.once('error',unavailable);
+  child.once('exit',unavailable);
  }
  async capture(exe,event,generation){
   const ticket=this.ticket=(this.ticket||0)+1;
   if(this.busy){this.queued={exe,event,generation};return;}this.busy=true;
   try{
    let result={};
-   if(Date.now()>(this.cooldown.get(event.hwnd)||0)){
-    try{result=await this.read(exe,['uia',event.hwnd,String(event.x),String(event.y)]);}catch{this.cooldown.set(event.hwnd,Date.now()+10000);}
-   }
+   try{result=await this.read(exe,['uia',event.hwnd,String(event.x),String(event.y)]);}catch{/* Let this selection use the copy fallback. */}
    if(generation!==this.generation||ticket!==this.ticket||result.blocked)return;
-   if(!result.text){
-    this.suppressClipboard(3000);
-    try{result=await this.read(exe,['copy',event.hwnd],1800);}catch{return;}
+   if(typeof result.text!=='string'||!result.text.trim()){
+    this.suppressClipboard(4000);
+    try{
+     result=await this.read(exe,['copy',event.hwnd],1800);
+     if(result.retryable){
+      await delay(120);
+      if(generation!==this.generation||ticket!==this.ticket)return;
+      result=await this.read(exe,['copy',event.hwnd],1800);
+     }
+    }catch{return;}
     finally{this.suppressClipboard(800);}
    }
    if(generation===this.generation&&ticket===this.ticket&&typeof result.text==='string'&&result.text.trim())this.emit('text',{...event,text:result.text.trim()});
   }finally{this.busy=false;const next=this.queued;this.queued=null;if(next&&next.generation===this.generation)void this.capture(next.exe,next.event,next.generation);}
  }
- stop(){this.generation++;this.queued=null;this.child?.kill();this.child=null;this.cooldown.clear();}
+ stop(){this.generation++;this.queued=null;this.child?.kill();this.child=null;}
 }
-module.exports={SelectionWatcher,query,executable};
+module.exports={SelectionWatcher,query,executable,raiseSelectionPopup};

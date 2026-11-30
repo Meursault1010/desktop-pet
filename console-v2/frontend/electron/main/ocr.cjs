@@ -13,7 +13,7 @@ function command(){
 }
 class LocalOCR {
  constructor({launch=spawn,getCommand=command,timeout=90000}={}){this.launch=launch;this.getCommand=getCommand;this.timeout=timeout;this.busy=false;}
- async recognize(buffer){
+ async recognize(buffer,{screenText=false}={}){
   if(this.busy)throw Error('正在识别另一张图片，请稍候');
   this.busy=true;
   try{
@@ -36,7 +36,7 @@ class LocalOCR {
       finish(null,{text:result.text.slice(0,18000),truncated:!!result.truncated,lines:result.lines});
      }catch{finish(Error('本地 OCR 识别失败，请尝试其他图片'));}
     });
-    child.stdin.end(JSON.stringify({image:buffer.toString('base64')}));
+    child.stdin.end(JSON.stringify({image:buffer.toString('base64'),...(screenText?{screenText:true}:{})}));
    });
   }finally{this.busy=false;}
  }

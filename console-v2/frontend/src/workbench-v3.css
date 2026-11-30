@@ -390,9 +390,18 @@ input:focus,textarea:focus,select:focus{background:var(--surface);border-color:v
 .chat-turn{max-width:100%}
 .chat-turn>span{margin:0 0 7px;font-size:11px;color:var(--muted)}
 .chat-turn.assistant .chat-body{margin-top:0;padding:0;background:transparent;border:0;border-radius:0}
-.chat-turn.user{padding:17px 0;background:transparent;border-radius:0}
+.chat-turn.user{padding:4px 0;background:transparent;border-radius:0}
 .chat-turn.assistant .chat-body p{font-size:14px;line-height:1.8}
-.chat-turn.user .chat-body{width:fit-content;max-width:min(84%,680px);margin-left:auto;padding:0;background:transparent;border:0;border-radius:0}
+.chat-transcript>.chat-turn.user>.chat-body{
+  inline-size:fit-content;
+  min-inline-size:min(9rem,100%);
+  max-inline-size:min(88%,720px);
+  margin:0 0 0 auto;
+  padding:12px clamp(16px,2vw,24px);
+  background:transparent;
+  border:0;
+  text-align:left;
+}
 .chat-turn.user .chat-body p{font-size:14px;line-height:1.7}
 .chat-empty{width:100%;max-width:680px;min-height:0!important;height:100%;padding:12px 0!important;justify-content:center}
 .assistant-portrait{width:58px;height:70px;overflow:hidden;border-radius:0;background:transparent;margin:0 0 9px}

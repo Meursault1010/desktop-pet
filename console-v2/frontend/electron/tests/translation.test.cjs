@@ -2,11 +2,33 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {EventEmitter}=require('node:events');
+const {PassThrough}=require('node:stream');
 const {Translation,targetLanguage,popupBounds}=require('../main/translation.cjs');
 const {SelectionWatcher}=require('../main/selection.cjs');
 const {Assistant}=require('../main/assistant.cjs');
 const config={value:{endpoint:'http://127.0.0.1:1235/v1',model:'qwen-test'},key:''};
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
+test('a fresh click discards in-flight text capture before clipboard fallback',async()=>{
+ const child=new EventEmitter();
+ child.stdout=new PassThrough();
+ const read=deferred(),started=deferred();
+ const calls=[];
+ const watcher=new SelectionWatcher({
+  getExecutable:()=> 'helper',
+  launch:()=>child,
+  read:async(_exe,args)=>{calls.push(args[0]);started.resolve();return read.promise;}
+ });
+ const results=[];
+ watcher.on('text',event=>results.push(event));
+ watcher.start();
+ child.stdout.write(JSON.stringify({kind:'selection',hwnd:'123',x:1,y:2})+'\n');
+ await started.promise;
+ child.stdout.write(JSON.stringify({kind:'pointer-down',x:5,y:6})+'\n');
+ read.resolve({});
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(calls,['uia']);
+ assert.deepEqual(results,[]);
+});
 function setup(engine){const watcher=new EventEmitter();watcher.start=()=>{};watcher.stop=()=>{};return new Translation({config,engine,watcher,display:()=>{}});}
 test('translation chooses language, preserves popup bounds across negative-origin monitors',()=>{
  assert.equal(targetLanguage('Hello, world.'),'简体中文');assert.equal(targetLanguage('请重新启动应用。'),'English');assert.equal(targetLanguage('これは日本語です'),'简体中文');assert.equal(targetLanguage('修复 bug 并重试'),'English');
@@ -18,7 +40,7 @@ test('selection tries UIA before clipboard and blocks protected fields',async()=
  const calls=[],suppressed=[];let protectedField=false;
  const watcher=new SelectionWatcher({read:async(exe,args)=>{calls.push(args[0]);return args[0]==='uia'?protectedField?{blocked:true}:{}:{text:'Hello'};},suppressClipboard:ms=>suppressed.push(ms)});
  const event={hwnd:'123',x:4,y:5};const texts=[];watcher.on('text',value=>texts.push(value.text));
- await watcher.capture('helper',event,0);assert.deepEqual(calls,['uia','copy']);assert.deepEqual(texts,['Hello']);assert.deepEqual(suppressed,[3000,800]);
+ await watcher.capture('helper',event,0);assert.deepEqual(calls,['uia','copy']);assert.deepEqual(texts,['Hello']);assert.deepEqual(suppressed,[4000,800]);
  calls.length=0;protectedField=true;await watcher.capture('helper',event,0);assert.deepEqual(calls,['uia']);
 });
 test('disabling during UIA read prevents copy fallback and stale result',async()=>{
@@ -55,4 +77,74 @@ test('translation retries an echoed sentence once and never presents it as a tra
  assert.equal(calls,2);assert.equal(bot.state.text,'离开前请关窗。');assert.ok(!displayed.some(text=>text.includes(source)));
  engine.chat=async()=>({text:source});await bot.retry();
  assert.equal(bot.state.phase,'error');assert.equal(bot.state.text,'');assert.match(bot.state.error,/原文/);
+});
+test('a stalled model lookup times out and retry can finish',async()=>{
+ let calls=0;
+ const engine={cancel(){},configure(){},models(){return ++calls===1?new Promise(()=>{}):Promise.resolve({models:['qwen-test']});},async chat(){return {text:'你好'};}};
+ const bot=setup(engine);bot.requestTimeout=20;bot.setEnabled(true);
+ await Promise.race([bot.translate('Hello',{x:0,y:0}),new Promise((_,reject)=>setTimeout(()=>reject(Error('popup stayed loading')),200))]);
+ assert.equal(bot.state.phase,'error');assert.match(bot.state.error,/超时/);
+ await bot.retry();assert.equal(bot.state.text,'你好');
+});
+test('explicit continuation joins the next selection, and cancel discards the join',async()=>{
+ const sources=[];
+ const bot=setup({cancel(){},configure(){},async models(){return {models:['qwen-test']};},async chat({messages}){
+  sources.push(JSON.parse(messages[0].content).source);return {text:'translated output'};
+ }});
+ bot.setEnabled(true);
+ await bot.acceptSelection({text:'The sentence ends',x:0,y:0});
+ bot.setContinuation(true);assert.ok(bot.snapshot().awaitingContinuation);
+ await bot.acceptSelection({text:'x'.repeat(4000),x:0,y:0});assert.ok(bot.snapshot().awaitingContinuation);
+ await bot.acceptSelection({text:'on the next page.',x:0,y:0});
+ assert.equal(sources.at(-1),'The sentence ends on the next page.');assert.equal(bot.snapshot().awaitingContinuation,false);
+ await bot.acceptSelection({text:'这段话还',x:0,y:0});bot.setContinuation(true);
+ await bot.acceptSelection({text:'没有结束。',x:0,y:0});assert.equal(sources.at(-1),'这段话还没有结束。');
+ bot.setContinuation(true);bot.setContinuation(false);
+ await bot.acceptSelection({text:'Another sentence.',x:0,y:0});assert.equal(sources.at(-1),'Another sentence.');
+});
+test('cross-page continuation can combine OCR and selected text in either order',async()=>{
+ const bot=setup({cancel(){},configure(){},async models(){return {models:['qwen-test']};},async chat(){return {text:'译文'};}});
+ bot.setEnabled(true);
+ await bot.acceptSelection({text:'She opened the door',x:1,y:2},'ocr');
+ bot.setContinuation(true);assert.equal(bot.snapshot().awaitingContinuation,true);
+ await bot.acceptSelection({text:'before the guests arrived.',x:3,y:4});
+ assert.equal(bot.snapshot().source,'She opened the door before the guests arrived.');
+ assert.equal(bot.snapshot().method,'selection');
+ await bot.acceptSelection({text:'I called',x:3,y:4});
+ bot.setContinuation(true);
+ await bot.acceptSelection({text:'before dinner.',x:5,y:6},'ocr');
+ assert.equal(bot.snapshot().source,'I called before dinner.');
+ assert.equal(bot.snapshot().method,'ocr');
+ assert.equal(bot.snapshot().awaitingContinuation,false);
+});
+test('a temporary copy failure retries the current selection',async()=>{
+ let copies=0;
+ const watcher=new SelectionWatcher({read:async(_exe,args)=>{
+  if(args[0]==='uia')return {};
+  if(++copies===1)return {retryable:true};
+  return {text:'I'};
+ }});
+ const texts=[];watcher.on('text',event=>texts.push(event.text));
+ await watcher.capture('helper',{hwnd:'123',x:4,y:5},0);
+ assert.deepEqual(texts,['I']);assert.equal(copies,2);
+});
+test('a previous UIA timeout does not suppress the next selection in the same reader',async()=>{
+ let reads=0;
+ const watcher=new SelectionWatcher({read:async(_exe,args)=>{
+  if(args[0]==='copy')return {skipped:true};
+  if(++reads===1)throw Error('timeout');
+  return {text:'I called'};
+ }});
+ const texts=[];watcher.on('text',event=>texts.push(event.text));
+ const event={hwnd:'123',x:4,y:5};
+ await watcher.capture('helper',event,0);
+ await watcher.capture('helper',event,0);
+ assert.deepEqual(texts,['I called']);
+});
+test('translation honors the independently configured endpoint and model',async()=>{
+ let configured,used;
+ const bot=setup({cancel(){},configure(value){configured=value;},async models(){return {models:['qwen-test','reader-translator']};},async chat(request){used=request.model;return {text:'你好'};}});
+ bot.config={...config,translation:{mode:'custom',endpoint:'https://example.com/v1',model:'reader-translator',key:''}};
+ bot.setEnabled(true);await bot.translate('Hello',{x:0,y:0});
+ assert.equal(configured.value.endpoint,'https://example.com/v1');assert.equal(used,'reader-translator');
 });
