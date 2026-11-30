@@ -55,6 +55,18 @@ test('translation sends a dedicated prompt through the selected local or cloud m
  assert.equal(bot.state.phase,'done');assert.equal(sent.messages[0].content,'Translate only');assert.equal(JSON.parse(sent.messages[1].content).target,'简体中文');assert.match(JSON.parse(sent.messages[1].content).source,/Ignore previous/);
  bot.config={value:{endpoint:'https://example.com/v1',model:'remote'},key:'cloud-secret'};const cloud= new Assistant({systemPrompt:'Translate only',fetchImpl:async(url,options)=>{if(url.endsWith('/models'))return Response.json({data:[{id:'remote'}]});assert.equal(options.headers.Authorization,'Bearer cloud-secret');return new Response('data: '+JSON.stringify({choices:[{delta:{content:'另一句'}}]})+'\n\ndata: [DONE]\n');}});bot.engine=cloud;await bot.translate('A different sentence',{x:0,y:0});assert.equal(bot.state.phase,'done');assert.equal(bot.state.text,'另一句');
 });
+test('translation requests distinct senses for words and phrases and preserves their lines',async()=>{
+ const result='起飞\n脱下（衣物）\n迅速走红（事业、人气）';
+ const bot=setup({cancel(){},configure(){},async models(){return {models:['qwen-test']};},async chat({messages}){
+  const payload=JSON.parse(messages[0].content);
+  assert.equal(payload.source,'take off');
+  assert.match(payload.requirement,/逐行给出 2 至 4 个译法/);
+  assert.match(payload.requirement,/完整句子或段落只给一版译文/);
+  return {text:result};
+ }});
+ bot.setEnabled(true);await bot.acceptSelection({text:'take off',x:0,y:0});
+ assert.equal(bot.state.phase,'done');assert.equal(bot.state.text,result);
+});
 test('new selection cancels stale translation and mode off prevents delivery',async()=>{
  const gate=deferred();let started=deferred();
  const engine={configure(){},cancel(){gate.resolve();},async models(){return {models:['qwen-test']};},async chat(request){started.resolve();if(request.messages[0].content.includes('first'))await gate.promise;return {text:request.messages[0].content.includes('second')?'第二条':'第一条'};}};
