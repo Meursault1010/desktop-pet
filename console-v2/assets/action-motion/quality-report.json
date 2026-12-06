@@ -251,60 +251,6 @@
     "construction": "raw",
     "playback_peak": 7.997
   },
-  "play-climb-down:0>play-climb-down:1": {
-    "accepted": true,
-    "original_jump": 156.179,
-    "largest_step": 23.409,
-    "switch": 0.7,
-    "area_ok": true,
-    "construction": "aligned",
-    "playback_peak": 21.482
-  },
-  "play-climb-down:1>play-climb-down:2": {
-    "accepted": true,
-    "original_jump": 189.409,
-    "largest_step": 38.566,
-    "switch": 0.7,
-    "area_ok": true,
-    "construction": "aligned",
-    "playback_peak": 28.886
-  },
-  "play-climb-down:2>play-climb-down:3": {
-    "accepted": true,
-    "original_jump": 109.925,
-    "largest_step": 23.278,
-    "switch": 0.35,
-    "area_ok": true,
-    "construction": "aligned",
-    "playback_peak": 52.115
-  },
-  "play-climb-down:3>play-climb-down:4": {
-    "accepted": true,
-    "original_jump": 75.704,
-    "largest_step": 8.682,
-    "switch": 0.3,
-    "area_ok": true,
-    "construction": "aligned",
-    "playback_peak": 6.55
-  },
-  "play-climb-down:4>play-climb-down:5": {
-    "accepted": true,
-    "original_jump": 140.686,
-    "largest_step": 32.252,
-    "switch": 0.5,
-    "area_ok": true,
-    "construction": "aligned",
-    "playback_peak": 47.746
-  },
-  "play-climb-down:5>play-climb-down:0": {
-    "accepted": true,
-    "original_jump": 160.144,
-    "largest_step": 64.32,
-    "switch": 0.7,
-    "area_ok": true,
-    "construction": "aligned",
-    "playback_peak": 62.218
-  },
   "play-climb-up:0>play-climb-up:1": {
     "accepted": true,
     "original_jump": 52.937,

@@ -8,7 +8,6 @@
     "prone-chin": "1b35cc7a8b4c78dc48798daa4a1956f2e6cd08f21ea23c50292ab17edf33226a",
     "sit-relaxed": "33192ede8f09c527a7c2440f987adaf8bb3a6503b8566743e20dbc1279589e35",
     "sit-swing": "b514eebe401882d1ebb74c1019c0acd75c85b8893b2fd2a6889c0404f20463de",
-    "play-climb-down": "616e1622085e14566c5d373b26fafef1a13fe476f1d653684a13ca881e5acff1",
     "play-peek": "1161c2c2133605617b8ac78ee6a5fc599e5dedb44c71c48c4b046bd6d905e466",
     "reading-pose-1": "518f53e936ebacf4d56086c992972c370a133434dca49eaec9be02edf655d511",
     "reading-pose-2": "198fb86d32849331a1027db021bba2e2c3b50b5f6da86a3e5bf1c3e4a5bff49a",
@@ -151,36 +150,6 @@
     },
     "lazy-roll-toward:9>lazy-roll-toward:10": {
       "file": "lazy-roll-toward_9--lazy-roll-toward_10.png",
-      "frames": 25,
-      "columns": 5
-    },
-    "play-climb-down:0>play-climb-down:1": {
-      "file": "play-climb-down_0--play-climb-down_1.png",
-      "frames": 25,
-      "columns": 5
-    },
-    "play-climb-down:1>play-climb-down:2": {
-      "file": "play-climb-down_1--play-climb-down_2.png",
-      "frames": 25,
-      "columns": 5
-    },
-    "play-climb-down:2>play-climb-down:3": {
-      "file": "play-climb-down_2--play-climb-down_3.png",
-      "frames": 25,
-      "columns": 5
-    },
-    "play-climb-down:3>play-climb-down:4": {
-      "file": "play-climb-down_3--play-climb-down_4.png",
-      "frames": 25,
-      "columns": 5
-    },
-    "play-climb-down:4>play-climb-down:5": {
-      "file": "play-climb-down_4--play-climb-down_5.png",
-      "frames": 25,
-      "columns": 5
-    },
-    "play-climb-down:5>play-climb-down:0": {
-      "file": "play-climb-down_5--play-climb-down_0.png",
       "frames": 25,
       "columns": 5
     },
