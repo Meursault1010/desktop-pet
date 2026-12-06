@@ -218,13 +218,14 @@ class SleepCycle:
             self.interrupted_settle = None
             s.ambient.next_at = max(s.ambient.next_at, now+5)
             pet.state_changed.emit()
-        if self.active and not sleep_time():
+        within_sleep_hours = sleep_time()
+        if self.active and not within_sleep_hours:
             self.wake(pet, '睡眠时段结束', now)
-        if not sleep_time():
+        if not within_sleep_hours:
             self.site_attempted = False
             if patrol and patrol.kind == 'sleep_site':
                 patrol.suspend(now, '睡眠时段结束，取消休息路线')
-        if (not self.active and self.phase != 'waking' and sleep_time()
+        if (not self.active and self.phase != 'waking' and within_sleep_hours
                 and not (patrol and getattr(patrol, 'exploring', False) is True)
                 and now >= self.awake_until and not busy and pet.isVisible()
                 and not (s.action_player.action and not s.ambient.current

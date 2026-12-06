@@ -63,7 +63,7 @@ class WindowPerch:
                 return
         if self.active != self.attached:
             self.active = self.attached
-        if not self._allowed() or not self.enabled or now < self.next_at:
+        if not self.enabled or now < self.next_at or not self._allowed():
             return
         if self.try_perch(now):
             self.next_at = now+random.uniform(120, 240)

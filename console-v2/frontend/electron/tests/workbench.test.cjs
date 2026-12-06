@@ -3,6 +3,20 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {WorkbenchConfig}=require('../main/workbench-config.cjs');
+
+test('new profiles have the shared persona while existing saved choices win',()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'yuki-persona-'));
+ try{
+  const file=path.join(dir,'workbench.json');
+  const config=new WorkbenchConfig(file);
+  assert.match(config.snapshot().persona,/电子世界/);
+  assert.match(config.snapshot().memory,/共享角色约定/);
+  config.write(config.validate({persona:'我的人设',memory:''}));
+  const restored=new WorkbenchConfig(file).snapshot();
+  assert.equal(restored.persona,'我的人设');
+  assert.equal(restored.memory,'');
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
 const {validate}=require('../shared/protocol.cjs');
 test('workbench config persists allowed appearance and memory without exposing arbitrary fields',()=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'yuki-workbench-'));

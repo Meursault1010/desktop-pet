@@ -1,7 +1,7 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
-async function run({window,sidecar,stopAndQuit,quickTools}){
+async function run({window,sidecar,stopAndQuit,quickTools,desktopServices}){
  const results=[],errors=[],started=Date.now(),folder=process.env.YUKI_UI_CAPTURE_DIR;
  const ui=s=>window.webContents.executeJavaScript(s);
  window.webContents.on('console-message',e=>{if(e.level==='error'&&!/Failed to fetch|ERR_CONNECTION_REFUSED/.test(e.message))errors.push(e.message);});
@@ -18,6 +18,88 @@ async function run({window,sidecar,stopAndQuit,quickTools}){
   const petAsset=await ui(`new Promise((resolve,reject)=>{const image=new Image();image.onload=()=>resolve([image.naturalWidth,image.naturalHeight]);image.onerror=()=>reject(new Error('Missing pet asset route'));image.src='/pet-assets/living-idle/open.png';})`);
   assert.deepEqual(petAsset,[2048,2048]);
  });
+ if(process.env.YUKI_SYSTEM_SMOKE==='1'){
+  await check('fresh profile exposes the shipped persona and saves user changes',async()=>{
+   const original=await ui('window.yukiHost.workbenchConfig()');
+   assert.match(original.persona,/电子世界/);assert.match(original.memory,/共享角色约定/);
+   const updated=await ui(`window.yukiHost.workbenchSet({persona:'测试人设',memory:''})`);
+   assert.equal(updated.persona,'测试人设');assert.equal(updated.memory,'');
+   await ui(`window.yukiHost.workbenchSet(${JSON.stringify({persona:original.persona,memory:original.memory})})`);
+  });
+  await check('hidden workbench stops CPU sampling and receives desktop background events',async()=>{
+   const waitFor=async predicate=>{for(let i=0;i<100;i++){if(await predicate())return;await wait(100);}assert.fail('desktop status did not update');};
+   window.showInactive();
+   await waitFor(()=>desktopServices.cpuPrevious&&desktopServices.drivesInitialized);
+   assert.ok(desktopServices.worker.spawnargs.includes('watch-system'),'native device monitor should be ready');
+   await nav('角色');await waitFor(()=>desktopServices.cpuPrevious===null);
+   await nav('总览');await waitFor(()=>desktopServices.cpuPrevious);
+   window.minimize();await waitFor(()=>desktopServices.cpuPrevious===null);
+   fs.writeFileSync(path.join(desktopServices.inbox,'qa-hidden-build.json'),JSON.stringify({kind:'success',text:'后台任务测试'}));
+   await waitFor(()=>desktopServices.events.some(event=>event.text==='后台任务测试'));
+   assert.equal(desktopServices.systemTimer,null);
+   window.restore();await waitFor(()=>desktopServices.cpuPrevious);
+   assert.ok((await ui('window.yukiHost.desktopSnapshot()')).system.memoryTotal>0);
+  });
+  assert.deepEqual(errors,[]);await stopAndQuit();return;
+ }
+ if(process.env.YUKI_MODEL_MEMORY_SMOKE==='1'){
+  await check('model memory preference saves through the settings switch',async()=>{
+   await nav('设置');await click('通用');
+   const selector='[role="switch"][aria-label="空闲时释放模型内存"]';
+   const control=`document.querySelector(${JSON.stringify(selector)})`;
+   const checked=()=>ui(`${control}?.getAttribute('aria-checked')`);
+   const waitFor=async predicate=>{for(let i=0;i<60;i++){if(await predicate())return;await wait(100);}assert.fail('model memory preference did not update');};
+   await waitFor(()=>ui(`${control} && !${control}.disabled`));
+   const before=(await ui('window.yukiHost.modelConfig()')).builtinIdleUnload;
+   assert.equal(await checked(),String(before));
+   await ui(`${control}.click()`);
+   await waitFor(async()=>await checked()===String(!before));
+   assert.equal((await ui('window.yukiHost.modelConfig()')).builtinIdleUnload,!before);
+   await nav('总览');await nav('设置');
+   await waitFor(async()=>await checked()===String(!before));
+   await assert.rejects(ui('window.yukiHost.builtinIdleUnloadSet("false")'),/开关无效/);
+  });
+  assert.deepEqual(errors,[]);await stopAndQuit();return;
+ }
+ if(process.env.YUKI_PREVIEW_SMOKE==='1'){
+  await check('overview preview follows the page and native window visibility',async()=>{
+   const hasPreview=async()=>!!(await sidecar.request('get_state')).preview;
+   const waitFor=async(predicate)=>{for(let i=0;i<80;i++){if(await predicate())return;await wait(100);}assert.fail('overview preview did not update');};
+   window.showInactive();
+   await waitFor(async()=>await hasPreview());
+   await waitFor(()=>ui(`document.querySelector('.companion-art').src.startsWith('data:image/png;base64,')`));
+   await nav('角色');
+   await waitFor(async()=>!await hasPreview());
+   await click('外观');
+   await waitFor(()=>ui(`!!document.querySelector('.character-visual img')?.src.startsWith('data:image/png;base64,')`));
+   assert.equal(await hasPreview(),false,'appearance uses its own live frames');
+   await nav('总览');
+   await waitFor(async()=>await hasPreview());
+   window.hide();
+   await waitFor(async()=>!await hasPreview());
+   window.showInactive();
+   await waitFor(async()=>await hasPreview());
+   window.minimize();
+   await waitFor(async()=>!await hasPreview());
+   window.restore();
+   await waitFor(async()=>await hasPreview());
+  });
+  await check('packaged desktop actions are available without legacy workbench previews',async()=>{
+   const catalog=await ui(`fetch('/pet-assets/actions/catalog.json').then(response=>response.json())`);
+   await sidecar.request('wake_sleep');
+   for(const id of ['lazy-roll-toward','lazy-roll-away','sit-neat','stretch']){
+    const action=catalog.find(entry=>entry.id===id);
+    assert.ok(action?.atlas,id);
+    const atlasUrl=JSON.stringify('/pet-assets/'+action.atlas);
+    const width=await ui(`(async()=>{const image=new Image();image.src=${atlasUrl};await image.decode();return image.naturalWidth;})()`);
+    assert.equal(width,action.columns*action.cell,id);
+    assert.equal((await sidecar.request('play_action',{action_id:id})).ok,true);
+    await wait(200);
+    await sidecar.request('stop_action');
+   }
+  });
+  assert.deepEqual(errors,[]);await stopAndQuit();return;
+ }
  await check('header live status mirrors the backend activity without a reload',async()=>{
   const chip=()=>ui(`(()=>{const e=document.querySelector('.live-status');return e?{text:e.textContent.trim(),state:e.dataset.state}:null})()`);
   for(let i=0;i<100;i++){const s=(await sidecar.request('get_state')).state;if(s.visible&&!s.activity.label.startsWith('探头')&&!s.activity.label.startsWith('回望'))break;await wait(120);}

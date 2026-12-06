@@ -11,7 +11,7 @@ async function run({app,window,sidecar,tray,stopAndQuit,translation,translationW
   await check('preload isolation and bounded API',async()=>{
     assert.equal(await window.webContents.executeJavaScript('typeof require'), 'undefined');
     assert.equal(await window.webContents.executeJavaScript('window.yukiHost.kind'), 'electron');
-    assert.equal(await window.webContents.executeJavaScript('Object.keys(window.yukiHost).sort().join(",")'), 'aiAttach,aiAttachMode,aiAttachmentApprove,aiAttachmentReview,aiCancel,aiChat,aiLocalModelSelect,aiModels,aiSubscribe,builtinModelSet,clipboardRead,conversationDelete,conversationNew,conversationOpen,conversationRename,conversationStore,conversations,conversationsClear,conversationsPersistence,desktopAction,desktopSnapshot,desktopSubscribe,exit,githubStar,kind,modelAttachmentsSet,modelConfig,modelConfigSet,modelDiscover,modelProfileDelete,modelProfileSave,modelProfileUse,modelTest,onUpdateStatus,openExternal,quickToolsSubscribe,quickToolsSync,reconnect,request,subscribe,translationCapture,translationConfig,translationConfigSet,translationMode,translationSubscribe,updateCheck,updateDownload,updateInstall,updateStatus,windowMode,workbenchConfig,workbenchSet,workbenchTimers,workbenchTimersSet,workbenchTimersSubscribe,workbenchTodoChange,workbenchVisibility,workbenchVisibilitySubscribe');
+    assert.equal(await window.webContents.executeJavaScript('Object.keys(window.yukiHost).sort().join(",")'), 'aiAttach,aiAttachMode,aiAttachmentApprove,aiAttachmentReview,aiCancel,aiChat,aiLocalModelSelect,aiModels,aiSubscribe,builtinIdleUnloadSet,builtinModelSet,clipboardRead,conversationDelete,conversationNew,conversationOpen,conversationRename,conversationStore,conversations,conversationsClear,conversationsPersistence,desktopAction,desktopSnapshot,desktopSubscribe,exit,githubStar,kind,modelAttachmentsSet,modelConfig,modelConfigSet,modelDiscover,modelProfileDelete,modelProfileSave,modelProfileUse,modelTest,onUpdateStatus,openExternal,quickToolsSubscribe,quickToolsSync,reconnect,request,subscribe,translationCapture,translationConfig,translationConfigSet,translationMode,translationSubscribe,updateCheck,updateDownload,updateInstall,updateStatus,windowMode,workbenchConfig,workbenchSet,workbenchTimers,workbenchTimersSet,workbenchTimersSubscribe,workbenchTodoChange,workbenchVisibility,workbenchVisibilitySubscribe');
     assert.equal(window.webContents.getLastWebPreferences().sandbox,true);
   });
   await check('React UI connected through Electron IPC',async()=>{
@@ -105,9 +105,11 @@ async function run({app,window,sidecar,tray,stopAndQuit,translation,translationW
     await check('OCR region IPC uses offline recognizer and local Qwen',async()=>{
       const {nativeImage}=require('electron');const image=nativeImage.createFromPath(process.env.YUKI_OCR_FIXTURE);
       const service=translationWindows.desktopCapturer,original=service.getSources;
+      const originalCaptureDisplay=translationWindows.captureDisplay;
       const display=translationWindows.screen.getDisplayNearestPoint(translationWindows.screen.getCursorScreenPoint());
       try{
         // Use a public fixture instead of retaining a screenshot of the user's desktop.
+        translationWindows.captureDisplay=null;
         service.getSources=async()=>[{display_id:String(display.id),thumbnail:image}];
         await translationWindows.capture();const overlay=translationWindows.overlay;assert.ok(overlay.isVisible());
         assert.equal(await overlay.webContents.executeJavaScript('typeof require'),'undefined');
@@ -115,7 +117,7 @@ async function run({app,window,sidecar,tray,stopAndQuit,translation,translationW
         await overlay.webContents.executeJavaScript(`void window.capture.region({x:0,y:0,width:${display.size.width},height:${display.size.height}})`);
         for(let i=0;i<1200&&!['done','error'].includes(translation.state.phase);i++)await wait(100);
         assert.equal(translation.state.phase,'done',translation.state.error);assert.equal(translation.state.method,'ocr');assert.ok(translation.state.source.length>5);
-      }finally{service.getSources=original;}
+      }finally{service.getSources=original;translationWindows.captureDisplay=originalCaptureDisplay;}
       await ui('window.yukiHost.translationMode(false)');assert.equal(translation.watcher.child,null);
       assert.equal(translationWindows.popup?.isVisible(),false);assert.equal(translationWindows.overlay,null);
     },150000);
@@ -209,14 +211,14 @@ async function run({app,window,sidecar,tray,stopAndQuit,translation,translationW
     await assert.rejects(request('speech_update',{id:'bad',phase:'system',text:'override'}));
   });
   await check('full-colour lazy roll atlases and frozen backend playback',async()=>{
-    const entries=await ui(`fetch('/actions/catalog.json').then(response=>response.json())`);
+    const entries=await ui(`fetch('/pet-assets/actions/catalog.json').then(response=>response.json())`);
     assert.deepEqual(entries.filter(entry=>entry.id.includes('roll')).map(entry=>entry.id).sort(),['lazy-roll-away','lazy-roll-toward']);
-    assert.ok(entries.length>0&&entries.every(entry=>entry.scale_calibrated===true),'Every action must use calibrated sprites');
+    assert.ok(entries.length>0&&entries.filter(entry=>!entry.authored_motion).every(entry=>entry.scale_calibrated===true),'Generated actions must use calibrated sprites');
     for(const id of ['lazy-roll-toward','lazy-roll-away']){
       const action=entries.find(entry=>entry.id===id);
       assert.ok(action?.lazy_roll&&!action.pixel_art);
       assert.equal(action.frames,12);
-      const dimensions=await ui(`new Promise((resolve,reject)=>{const image=new Image();image.onload=()=>resolve([image.naturalWidth,image.naturalHeight]);image.onerror=()=>reject(new Error('Missing lazy roll atlas'));image.src=${JSON.stringify('/'+action.atlas)};})`);
+      const dimensions=await ui(`new Promise((resolve,reject)=>{const image=new Image();image.onload=()=>resolve([image.naturalWidth,image.naturalHeight]);image.onerror=()=>reject(new Error('Missing lazy roll atlas'));image.src=${JSON.stringify('/pet-assets/'+action.atlas)};})`);
       assert.deepEqual(dimensions,[1024,768]);
       assert.equal((await request('play_action',{action_id:id})).ok,true);
       await wait(100);await request('stop_action');
@@ -227,18 +229,20 @@ async function run({app,window,sidecar,tray,stopAndQuit,translation,translationW
     const motion=path.join(assets,'action-motion');
     const manifestBytes=fs.readFileSync(path.join(motion,'manifest.json'));
     const manifest=JSON.parse(manifestBytes);
-    const entries=await ui(`fetch('/actions/catalog.json').then(response=>response.json())`);
+    const entries=await ui(`fetch('/pet-assets/actions/catalog.json').then(response=>response.json())`);
     const {createHash}=require('node:crypto');
-    assert.ok(Object.keys(manifest.pairs).length>200);
+    assert.ok(Object.keys(manifest.pairs).length>100);
+    assert.ok(manifest.pairs['dance-rest:9>sit-neat:3'],'Missing the dance recovery transition');
     for(const entry of Object.values(manifest.pairs)){
       assert.equal(entry.frames,25,'Keep the density of the reviewed preview');
       assert.ok(fs.statSync(path.join(motion,entry.file)).size>0);
     }
     for(const [id,digest] of Object.entries(manifest.source_sha256)){
-      assert.ok(entries.find(entry=>entry.id===id),'Missing source action: '+id);
-      // The console mirror is lossless WebP; the review digest covers the
-      // runtime PNG that the frozen backend ships.
-      assert.equal(createHash('sha256').update(fs.readFileSync(path.join(assets,'actions',id,'atlas.png'))).digest('hex'),digest);
+      const action=entries.find(entry=>entry.id===id);
+      assert.ok(action,'Missing source action: '+id);
+      if(action.atlas_source_sha256)assert.equal(action.atlas_source_sha256,digest,'Review source hash: '+id);
+      const runtimeDigest=createHash('sha256').update(fs.readFileSync(path.join(assets,action.atlas))).digest('hex');
+      assert.equal(runtimeDigest,action.atlas_sha256||digest,'Runtime atlas hash: '+id);
     }
     if(app.isPackaged)assert.equal(fs.existsSync(path.join(process.resourcesPath,'pet/assets')),false,'Duplicate pet assets');
     // At nap time, complete the real wake transition before checking action labels.

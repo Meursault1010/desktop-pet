@@ -17,7 +17,7 @@ export type DesktopSnapshot = {
 export type ReasoningEffort = 'auto'|'low'|'medium'|'high';
 export type LocalService={label:string;endpoint:string;port:string;builtin:boolean;running:boolean;models:string[];note:string};
 export type ModelProfileSnapshot = {id:string;name:string;endpoint:string;model:string;reasoningEffort?:ReasoningEffort;keyPresent:boolean};
-export type ModelConfigSnapshot = {builtinEnabled?:boolean;builtinImporting?:boolean;builtinImportError?:string;allowRemoteAttachments?:boolean;endpoint:string;model:string;reasoningEffort?:ReasoningEffort;keyPresent:boolean;keyPersistent:boolean;secretUnavailable?:boolean;configUnavailable?:boolean;profiles?:ModelProfileSnapshot[]};
+export type ModelConfigSnapshot = {builtinEnabled?:boolean;builtinIdleUnload?:boolean;builtinImporting?:boolean;builtinImportError?:string;allowRemoteAttachments?:boolean;endpoint:string;model:string;reasoningEffort?:ReasoningEffort;keyPresent:boolean;keyPersistent:boolean;secretUnavailable?:boolean;configUnavailable?:boolean;profiles?:ModelProfileSnapshot[]};
 export type ModelConnectionTest = {endpoint:string;models:string[];listingAvailable:boolean;keyVerified:boolean;modelListed?:boolean|null;message:string};
 export type TranslationConfigSnapshot = {mode:'system'|'custom';provider:'local'|'cloud';endpoint:string;model:string;reasoningEffort?:ReasoningEffort;keyPresent:boolean};
 export type TranslationSnapshot={enabled:boolean;phase:string;source:string;text:string;error:string;target:string;method:string};
@@ -93,6 +93,7 @@ export interface DesktopHost {
   workbenchTimersSubscribe?(listener:(value:TimersSnapshot)=>void):()=>void;
   workbenchTodoChange?(change:TimersTodoChange):Promise<TimersSnapshot>;
   builtinModelSet?(enabled:boolean):Promise<ModelConfigSnapshot>;
+  builtinIdleUnloadSet?(enabled:boolean):Promise<ModelConfigSnapshot>;
   modelDiscover?():Promise<LocalService[]>;
   modelConfig?():Promise<ModelConfigSnapshot>;
   modelConfigSet?(input:{endpoint:string;model:string;reasoningEffort?:ReasoningEffort;apiKey?:string;clearKey?:boolean}):Promise<ModelConfigSnapshot>;

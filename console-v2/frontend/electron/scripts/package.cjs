@@ -26,8 +26,19 @@ async function main(){
   fs.writeFileSync(path.join(stage,'package.json'),JSON.stringify({name:'yuki',version,main:'electron/main/index.cjs',description:'yuki Windows desktop pet',author:'Meursault',private:true,...(clientId&&{githubAppClientId:clientId})},null,2));
   fs.copyFileSync(path.join(project,'THIRD-PARTY-NOTICES.md'),path.join(stage,'THIRD-PARTY-NOTICES.txt'));
   fs.cpSync(path.join(project,'licenses'),path.join(stage,'licenses'),{recursive:true});
-  for(const name of ['main','preload','shared','icons'])fs.cpSync(path.join(frontend,'electron',name),path.join(stage,'electron',name),{recursive:true});
-  fs.cpSync(path.join(frontend,'dist'),path.join(stage,'dist'),{recursive:true});
+  for(const name of ['main','preload','shared'])fs.cpSync(path.join(frontend,'electron',name),path.join(stage,'electron',name),{recursive:true});
+  const stagedIcons=path.join(stage,'electron/icons');
+  fs.mkdirSync(stagedIcons,{recursive:true});
+  for(const name of ['yuki-desktop-active-neat-v8.ico','yuki-desktop-frozen-block-v10.ico']){
+    fs.copyFileSync(path.join(frontend,'electron/icons',name),path.join(stagedIcons,name));
+  }
+  const webDist=path.join(frontend,'dist');
+  // The retired workbench action gallery still has source previews. The
+  // desktop pet uses the canonical atlases in the native backend instead.
+  fs.cpSync(webDist,path.join(stage,'dist'),{recursive:true,filter:source=>{
+    const relative=path.relative(webDist,source).split(path.sep).join('/');
+    return !/^actions\/[^/]+\/(atlas|poster)\.webp$/.test(relative);
+  }});
   // Only ship the document readers and their installed runtime dependencies.
   const copied=new Set();
   function copyDependency(name,from=frontend,optional=false){

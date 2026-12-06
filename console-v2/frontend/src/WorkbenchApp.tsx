@@ -41,6 +41,9 @@ export default function WorkbenchApp(){
  const [lyric,setLyric]=useState(()=>workbenchLyrics[Math.floor(Math.random()*workbenchLyrics.length)]);
  const [assistantOpened,setAssistantOpened]=useState(false);
  const [modelConnectionRevision,setModelConnectionRevision]=useState(0);
+ useEffect(()=>{
+  if(host?.kind==='electron')void host.request('set_overview_preview',{enabled:section==='overview'}).catch(()=>{});
+ },[section]);
  useEffect(()=>{if(section==='assistant')setAssistantOpened(true);},[section]);
  useEffect(()=>{
   // Fetch the code during idle time, without opening history or contacting a model.

@@ -135,6 +135,69 @@ function Wait-ForStartup([Diagnostics.Process]$Process, [string]$ReadyFile) {
     throw 'The new Yuki did not finish startup.'
 }
 
+function Remove-RepeatedBackupFiles([string]$Backup, [string]$Reference) {
+    # Never follow a directory junction or symlink. Compare bytes so that files
+    # saved or modified by the user remain recoverable in the older backup.
+    if ((Test-ReparsePoint $Backup) -or (Test-ReparsePoint $Reference)) { return $false }
+    $empty = $true
+    foreach ($entry in (Get-ChildItem -LiteralPath $Backup -Force)) {
+        $referencePath = Join-Path $Reference $entry.Name
+        try {
+            $peer = Get-Item -LiteralPath $referencePath -Force -ErrorAction SilentlyContinue
+            if ($null -eq $peer -or (Test-ReparsePoint $entry.FullName) -or (Test-ReparsePoint $peer.FullName) -or
+                $entry.PSIsContainer -ne $peer.PSIsContainer) {
+                $empty = $false
+            } elseif ($entry.PSIsContainer) {
+                if (-not (Remove-RepeatedBackupFiles $entry.FullName $peer.FullName)) { $empty = $false }
+            } elseif ($entry.Length -eq $peer.Length -and
+                (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash -ceq
+                (Get-FileHash -LiteralPath $peer.FullName -Algorithm SHA256).Hash) {
+                [IO.File]::Delete($entry.FullName)
+            } else {
+                $empty = $false
+            }
+        } catch {
+            $empty = $false
+        }
+    }
+    if ($empty) { [IO.Directory]::Delete($Backup) }
+    return $empty
+}
+
+function Complete-RollbackBackup([string]$Install, [string]$NewestBackup) {
+    $installPath = [IO.Path]::GetFullPath($Install)
+    $backupPath = [IO.Path]::GetFullPath($NewestBackup)
+    $backupParent = Split-Path -Parent $installPath
+    if (-not (Split-Path -Parent $backupPath).Equals($backupParent, $comparison) -or
+        (Split-Path -Leaf $backupPath) -cnotmatch '^\.yuki-previous-[a-f0-9]{12}$' -or
+        (Test-ReparsePoint $backupPath)) { return }
+
+    # A sibling record identifies a rollback directory created by a confirmed
+    # update for this installation. Older unmarked directories are left alone.
+    $newRecord = [IO.File]::Open("$backupPath.owner", [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+    try {
+        $bytes = $utf8.GetBytes($installPath)
+        $newRecord.Write($bytes, 0, $bytes.Length)
+    } finally { $newRecord.Dispose() }
+
+    foreach ($record in (Get-ChildItem -LiteralPath $backupParent -File -Force -Filter '.yuki-previous-*.owner')) {
+        if ($record.Name -cnotmatch '^\.yuki-previous-[a-f0-9]{12}\.owner$' -or
+            $record.FullName.Equals("$backupPath.owner", $comparison) -or
+            $record.Length -gt 4096 -or (Test-ReparsePoint $record.FullName)) { continue }
+        try {
+            if (-not [IO.File]::ReadAllText($record.FullName, $utf8).Equals($installPath, $comparison)) { continue }
+            $oldBackup = [IO.Path]::GetFullPath((Join-Path $backupParent $record.BaseName))
+            if (-not (Split-Path -Parent $oldBackup).Equals($backupParent, $comparison) -or
+                $oldBackup.Equals($installPath, $comparison)) { continue }
+            if (-not [IO.Directory]::Exists($oldBackup) -or (Remove-RepeatedBackupFiles $oldBackup $backupPath)) {
+                [IO.File]::Delete($record.FullName)
+            }
+        } catch {
+            try { Write-UpdateLog "Retained previous files at $($record.BaseName): $($_.Exception.Message)" } catch {}
+        }
+    }
+}
+
 $planPath = [IO.Path]::GetFullPath($Plan)
 $stage = Split-Path -Parent $planPath
 $stageParent = Split-Path -Parent $stage
@@ -238,6 +301,7 @@ try {
     Wait-ForStartup $newProcess $readyPath
     # Startup is the commit point. Reporting or cleanup failures cannot undo it.
     try { Write-UpdateLog "Updated to $targetVersion. Previous files: $oldDirectory" } catch {}
+    try { Complete-RollbackBackup $installDir $oldDirectory } catch { try { Write-UpdateLog $_.ToString() } catch {} }
     try { Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue } catch {}
     try { Write-Result 'success' '' } catch { try { Write-UpdateLog $_.ToString() } catch {} }
 } catch {

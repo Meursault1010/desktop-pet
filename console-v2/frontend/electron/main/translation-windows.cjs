@@ -2,10 +2,11 @@
 const path=require('node:path');
 const {webPreferences,harden,trusted}=require('./security.cjs');
 const {popupBounds}=require('./translation.cjs');
-const {raiseSelectionPopup}=require('./selection.cjs');
+const {raiseSelectionPopup,captureMonitor}=require('./selection.cjs');
+const POPUP_IDLE_MS=30_000;
 class TranslationWindows {
- constructor({BrowserWindow,screen,desktopCapturer,ipcMain,nativeImage,clipboard,translation,ocr,raisePopup=raiseSelectionPopup}){
-  Object.assign(this,{BrowserWindow,screen,desktopCapturer,ipcMain,nativeImage,clipboard,translation,ocr,raisePopup});
+ constructor({BrowserWindow,screen,desktopCapturer,ipcMain,nativeImage,clipboard,translation,ocr,captureDisplay=captureMonitor,raisePopup=raiseSelectionPopup,popupIdleMs=POPUP_IDLE_MS}){
+  Object.assign(this,{BrowserWindow,screen,desktopCapturer,ipcMain,nativeImage,clipboard,translation,ocr,captureDisplay,raisePopup,popupIdleMs});
   ipcMain.handle('yuki:translation-view',event=>{this.guard(event,this.popup);return translation.snapshot();});
   ipcMain.handle('yuki:translation-edit',async(event,source)=>{
    this.guard(event,this.popup);
@@ -95,7 +96,10 @@ class TranslationWindows {
   this.popup.on('will-resize',(_event,{width,height})=>{this.popupSize={width,height};});
   const popup=this.popup;
   harden(popup);popup.setMenuBarVisibility(false);
-  popup.on('closed',()=>{if(this.popup===popup)this.popup=null;});
+  popup.on('closed',()=>{
+   if(this.popup!==popup)return;
+   this.clearPopupIdleTimer();this.popup=null;this.popupReady=null;this.gesture=null;
+  });
   popup.webContents.on('render-process-gone',()=>{if(!popup.isDestroyed())popup.destroy();});
   this.popupReady=popup.loadURL('yuki://app/translation.html').catch(error=>{
    if(!popup.isDestroyed())popup.destroy();
@@ -104,6 +108,7 @@ class TranslationWindows {
   await this.popupReady;
  }
  async show(point){
+  this.clearPopupIdleTimer();
   const generation=this.translation.generation;
   try{await this.createPopup();}catch(error){
    if(!this.translation.enabled||generation!==this.translation.generation)return;
@@ -121,6 +126,7 @@ class TranslationWindows {
  restorePopup(){
   const popup=this.popup;
   if(!popup||popup.isDestroyed())return;
+  this.clearPopupIdleTimer();
   popup.showInactive();
   // Assign the topmost level after mapping the window. Raising an inactive
   // window within its current level can leave it below the reader on Windows.
@@ -137,33 +143,81 @@ class TranslationWindows {
   const bounds=popup.getBounds();
   if(x<bounds.x||y<bounds.y||x>=bounds.x+bounds.width||y>=bounds.y+bounds.height)this.dismiss();
  }
- dismiss(){this.captureGeneration++;this.gesture=null;this.translation.cancel();this.translation.setContinuation?.(false);this.popup?.hide();}
- closeOverlay(){this.overlay?.destroy();this.overlay=null;this.captureImage=null;}
+ clearPopupIdleTimer(){clearTimeout(this.popupIdleTimer);this.popupIdleTimer=null;}
+ dismiss(){
+  this.captureGeneration++;this.captureRequest?.abort();this.gesture=null;
+  this.translation.cancel();this.translation.setContinuation?.(false);
+  const popup=this.popup;
+  if(!popup||popup.isDestroyed())return;
+  popup.hide();
+  if(this.popupIdleTimer)return;
+  this.popupIdleTimer=setTimeout(()=>{
+   this.popupIdleTimer=null;
+   if(this.popup!==popup||popup.isDestroyed()||popup.isVisible()||this.translation.snapshot().awaitingContinuation)return;
+   popup.destroy();
+  },this.popupIdleMs);
+  this.popupIdleTimer.unref();
+ }
+ closeOverlay(){
+  const overlay=this.overlay;
+  this.overlay=null;this.captureImage=null;
+  if(overlay&&!overlay.isDestroyed?.())overlay.destroy();
+ }
+ async screenshot(display,signal){
+  if(this.captureDisplay&&this.screen.dipToScreenPoint){
+   try{
+    const bounds=display.bounds;
+    const center={x:bounds.x+Math.floor(bounds.width/2),y:bounds.y+Math.floor(bounds.height/2)};
+    const point=this.screen.dipToScreenPoint(center);
+    const image=await this.captureDisplay(point,this.nativeImage,{signal});
+    const size=image.getSize();
+    if(!image.isEmpty()&&Math.abs(size.width-bounds.width*display.scaleFactor)<=1&&Math.abs(size.height-bounds.height*display.scaleFactor)<=1)return image;
+   }catch{signal.throwIfAborted();}
+  }
+  signal.throwIfAborted();
+  const sources=await this.desktopCapturer.getSources({types:['screen'],thumbnailSize:{width:Math.ceil(display.size.width*display.scaleFactor),height:Math.ceil(display.size.height*display.scaleFactor)}});
+  signal.throwIfAborted();
+  const thumbnail=sources.find(item=>item.display_id===String(display.id))?.thumbnail;
+  if(!thumbnail||thumbnail.isEmpty())throw Error('无法截取当前屏幕，请检查屏幕捕获权限');
+  return thumbnail;
+ }
  async capture(){
   if(!this.translation.enabled)throw Error('请先开启划线翻译模式');
   if(this.overlay||this.capturing)return;
   this.capturing=true;
   const waiting=this.translation.snapshot().awaitingContinuation;
+  let request;
   try{
-   if(waiting)this.popup?.hide();else this.dismiss();
+   if(waiting){this.clearPopupIdleTimer();this.popup?.hide();}else this.dismiss();
    this.closeOverlay();
    const generation=this.captureGeneration;
-   await new Promise(resolve=>setTimeout(resolve,100));
+   request=new AbortController();this.captureRequest=request;
    const display=this.screen.getDisplayNearestPoint(this.screen.getCursorScreenPoint());
-   const sources=await this.desktopCapturer.getSources({types:['screen'],thumbnailSize:{width:Math.ceil(display.size.width*display.scaleFactor),height:Math.ceil(display.size.height*display.scaleFactor)}});
-   const source=sources.find(item=>item.display_id===String(display.id));
+   await new Promise(resolve=>setTimeout(resolve,100));
+   if(request.signal.aborted)return;
+   const image=await this.screenshot(display,request.signal);
    if(generation!==this.captureGeneration||!this.translation.enabled)return;
-   if(!source||source.thumbnail.isEmpty())throw Error('无法截取当前屏幕，请检查屏幕捕获权限');
-   this.captureImage=source.thumbnail;
-   this.overlay=new this.BrowserWindow({...display.bounds,show:false,frame:false,resizable:false,alwaysOnTop:true,skipTaskbar:true,backgroundColor:'#102334',webPreferences:webPreferences(path.join(__dirname,'../preload/capture.cjs'))});
-   harden(this.overlay);this.overlay.setMenuBarVisibility(false);this.overlay.on('closed',()=>{this.overlay=null;});
-   const overlay=this.overlay;await overlay.loadURL('yuki://app/capture.html');if(!overlay.isDestroyed()&&generation===this.captureGeneration&&this.translation.enabled){overlay.show();overlay.focus();}
+   const overlay=new this.BrowserWindow({...display.bounds,show:false,frame:false,resizable:false,alwaysOnTop:true,skipTaskbar:true,backgroundColor:'#102334',webPreferences:webPreferences(path.join(__dirname,'../preload/capture.cjs'))});
+   this.overlay=overlay;this.captureImage=image;
+   harden(overlay);overlay.setMenuBarVisibility(false);
+   const restoreAfterClose=()=>{
+    if(this.overlay!==overlay)return;
+    this.closeOverlay();
+    if(this.translation.enabled&&this.translation.snapshot().awaitingContinuation)this.restorePopup();
+   };
+   overlay.on('closed',restoreAfterClose);
+   overlay.webContents.on('render-process-gone',restoreAfterClose);
+   await overlay.loadURL('yuki://app/capture.html');
+   if(overlay.isDestroyed())return;
+   if(generation!==this.captureGeneration||!this.translation.enabled){this.closeOverlay();return;}
+   overlay.show();overlay.focus();
   }catch(error){
    this.closeOverlay();
+   if(request?.signal.aborted)return;
    if(waiting&&this.translation.snapshot().awaitingContinuation)this.restorePopup();
    throw error;
-  }finally{this.capturing=false;}
+  }finally{this.captureRequest=null;this.capturing=false;}
  }
- stop(){this.translation.watcher?.off('pointer-down',this.onPointerDown);this.captureGeneration++;this.closeOverlay();this.popup?.destroy();this.popup=null;}
+ stop(){this.translation.watcher?.off('pointer-down',this.onPointerDown);this.captureGeneration++;this.captureRequest?.abort();this.clearPopupIdleTimer();this.closeOverlay();this.popup?.destroy();this.popup=null;}
 }
 module.exports={TranslationWindows};

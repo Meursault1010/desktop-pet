@@ -5,9 +5,9 @@ const {EventEmitter}=require('node:events');
 const {TranslationWindows}=require('../main/translation-windows.cjs');
 function setup(ocr){
  const handlers=new Map(),area={x:0,y:0,width:1920,height:1080};let bounds={x:200,y:160,width:420,height:360};
- const windows=new TranslationWindows({ipcMain:{handle:(name,callback)=>handlers.set(name,callback)},screen:{getDisplayNearestPoint:()=>({workArea:area})},translation:{cancel(){}},ocr,raisePopup:async()=>true});
+ const windows=new TranslationWindows({ipcMain:{handle:(name,callback)=>handlers.set(name,callback)},screen:{getDisplayNearestPoint:()=>({workArea:area})},translation:{cancel(){},snapshot:()=>({})},ocr,raisePopup:async()=>true});
  windows.guard=()=>{};
- windows.popup={getBounds:()=>({...bounds}),setPosition:(x,y)=>{bounds={...bounds,x,y};},setSize:(width,height)=>{bounds={...bounds,width,height};},hide(){}};
+ windows.popup={getBounds:()=>({...bounds}),setPosition:(x,y)=>{bounds={...bounds,x,y};},setSize:(width,height)=>{bounds={...bounds,width,height};},hide(){},isDestroyed:()=>false,isVisible:()=>true};
  return {windows,gesture:input=>handlers.get('yuki:translation-gesture')({},input),captureRegion:region=>handlers.get('yuki:capture-region')({},region),bounds:()=>({...bounds})};
 }
 test('quick queued window drag uses event coordinates and keeps the title reachable',()=>{
@@ -68,6 +68,52 @@ test('a failed popup load is replaced before showing the translation',async()=>{
  assert.deepEqual(windows.popupSize,{width:420,height:360});
  windows.popup.emit('will-resize',{}, {width:500,height:400});
  assert.deepEqual(windows.popupSize,{width:500,height:400});
+});
+test('a hidden popup is released while its chosen size survives and reuse cancels disposal',t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const {windows}=setup();let visible=true,released=0,joining=false;
+ windows.popupIdleMs=30;
+ windows.translation.snapshot=()=>({phase:'done',awaitingContinuation:joining});
+ Object.assign(windows.popup,{
+  hide(){visible=false;},showInactive(){visible=true;},isVisible:()=>visible,isDestroyed:()=>released>0,
+  destroy(){released++;},setAlwaysOnTop(){},getNativeWindowHandle:()=>Buffer.alloc(8)
+ });
+ windows.popupSize={width:500,height:400};
+ windows.dismiss();t.mock.timers.tick(29);
+ assert.equal(released,0);assert.equal(visible,false);
+ windows.restorePopup();t.mock.timers.tick(30);
+ assert.equal(released,0);assert.equal(visible,true);
+ windows.dismiss();joining=true;t.mock.timers.tick(30);
+ assert.equal(released,0);
+ joining=false;windows.dismiss();t.mock.timers.tick(30);
+ assert.equal(released,1);assert.deepEqual(windows.popupSize,{width:500,height:400});
+});
+test('screen capture requests just the selected mixed-DPI display and can fall back',async()=>{
+ const {windows}=setup();
+ const display={id:21,bounds:{x:-1536,y:48,width:1536,height:864},size:{width:1536,height:864},scaleFactor:1.25};
+ const shot={isEmpty:()=>false,getSize:()=>({width:1920,height:1080})};
+ const fallback={isEmpty:()=>false};
+ let calls=0;
+ windows.screen.dipToScreenPoint=center=>{
+  assert.deepEqual(center,{x:-768,y:480});return {x:-960,y:600};
+ };
+ windows.captureDisplay=async(point,_image,{signal})=>{
+  assert.deepEqual(point,{x:-960,y:600});assert.ok(!signal.aborted);return shot;
+ };
+ windows.desktopCapturer={getSources:async options=>{
+  calls++;
+  assert.deepEqual(options,{types:['screen'],thumbnailSize:{width:1920,height:1080}});
+  return [{display_id:'2',thumbnail:{}},{display_id:'21',thumbnail:fallback}];
+ }};
+ const request=new AbortController();
+ assert.equal(await windows.screenshot(display,request.signal),shot);
+ assert.equal(calls,0);
+ windows.captureDisplay=async()=>{throw Error('unavailable');};
+ assert.equal(await windows.screenshot(display,request.signal),fallback);
+ assert.equal(calls,1);
+ request.abort();
+ await assert.rejects(windows.screenshot(display,request.signal),{name:'AbortError'});
+ assert.equal(calls,1);
 });
 test('a small OCR crop is enlarged, and a failed second page preserves the pending text',async()=>{
  let fail=true;

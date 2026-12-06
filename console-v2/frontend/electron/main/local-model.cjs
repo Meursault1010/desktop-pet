@@ -5,9 +5,12 @@ const net=require('node:net');
 const {spawn}=require('node:child_process');
 const ENDPOINT='http://127.0.0.1:1236/v1';
 const MODEL='qwen3.8-4b-distill';
+const IDLE_TIMEOUT=5*60_000;
+const START_TIMEOUT=120_000;
 class LocalModel {
-  constructor({root,log=()=>{},fetchImpl=fetch,spawnProcess=spawn}){
-    Object.assign(this,{root,log,fetch:fetchImpl,spawnProcess});this.child=null;this.starting=null;this.stopped=false;
+  constructor({root,log=()=>{},fetchImpl=fetch,spawnProcess=spawn,idleTimeout=IDLE_TIMEOUT}){
+    Object.assign(this,{root,log,fetch:fetchImpl,spawnProcess,idleTimeout});this.child=null;this.starting=null;this.stopped=false;
+    this.idleUnload=false;this.activeUsers=0;this.idleTimer=null;this.stoppingChild=null;
   }
   get available(){return fs.existsSync(path.join(this.root,'runtime/llama-server.exe'))&&fs.existsSync(path.join(this.root,'Qwen3.8-4B-Q4_K_M.gguf'));}
   async ready(){
@@ -16,7 +19,50 @@ class LocalModel {
   ensure(){
     if(this.stopped)return Promise.reject(Error('本地模型已停止'));
     if(this.starting)return this.starting;
-    this.starting=this.start().finally(()=>{this.starting=null;});return this.starting;
+    this.cancelIdleTimer();
+    this.starting=(async()=>{
+      if(this.stoppingChild)await this.stoppingChild;
+      if(this.stopped)throw Error('本地模型已停止');
+      await this.start();
+    })().finally(()=>{this.starting=null;this.scheduleIdleUnload();});
+    return this.starting;
+  }
+  waitUntilReady(signal){
+    if(!signal)return this.ensure();
+    signal.throwIfAborted();
+    return new Promise((resolve,reject)=>{
+      const abort=()=>reject(signal.reason);
+      signal.addEventListener('abort',abort,{once:true});
+      this.ensure().then(resolve,reject).finally(()=>signal.removeEventListener('abort',abort));
+    });
+  }
+  setIdleUnload(enabled){
+    this.idleUnload=enabled;
+    this.scheduleIdleUnload();
+  }
+  acquire(){
+    this.activeUsers++;
+    this.cancelIdleTimer();
+    let released=false;
+    return ()=>{
+      if(released)return;
+      released=true;
+      this.activeUsers--;
+      this.scheduleIdleUnload();
+    };
+  }
+  cancelIdleTimer(){
+    clearTimeout(this.idleTimer);
+    this.idleTimer=null;
+  }
+  scheduleIdleUnload(){
+    this.cancelIdleTimer();
+    if(!this.idleUnload||this.activeUsers||this.starting||this.stopped||!this.child)return;
+    this.idleTimer=setTimeout(()=>{
+      this.idleTimer=null;
+      void this.terminateChild().catch(this.log);
+    },this.idleTimeout);
+    this.idleTimer.unref();
   }
   async start(){
     if(await this.ready())return;
@@ -31,10 +77,10 @@ class LocalModel {
       ],{cwd:this.root,windowsHide:true,stdio:['ignore','ignore','pipe']});
       this.child=child;this.failure=null;
       child.stderr.on('data',data=>this.log('[Qwen] '+data.toString().slice(-2000)));
-      child.once('error',error=>{this.failure=error;});
-      child.once('close',code=>{if(this.child===child)this.child=null;this.failure=this.failure||Error('Qwen 进程已退出（'+code+'），请查看 Yuki 日志。');});
+      child.once('error',error=>{if(this.child===child)this.failure=error;});
+      child.once('close',code=>{if(this.child===child){this.child=null;this.cancelIdleTimer();this.failure=this.failure||Error('Qwen 进程已退出（'+code+'），请查看 Yuki 日志。');}});
     }
-    const deadline=Date.now()+120000;
+    const deadline=Date.now()+START_TIMEOUT;
     while(Date.now()<deadline){
       if(this.stopped)throw Error('本地模型已停止');
       if(this.failure)throw this.failure;
@@ -50,8 +96,19 @@ class LocalModel {
   }
   async stop(){
     this.stopped=true;
-    const child=this.child;if(!child)return;
-    await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('Model process did not exit; retry disabling.')),5000);child.once('close',()=>{clearTimeout(timer);resolve();});child.kill();});
+    this.cancelIdleTimer();
+    await this.terminateChild();
+  }
+  terminateChild(){
+    if(this.stoppingChild)return this.stoppingChild;
+    const child=this.child;if(!child)return Promise.resolve();
+    this.stoppingChild=new Promise((resolve,reject)=>{
+      const closed=()=>{clearTimeout(timer);resolve();};
+      const timer=setTimeout(()=>{child.off('close',closed);reject(Error('本地模型进程未退出，请稍后重试。'));},5000);
+      child.once('close',closed);
+      child.kill();
+    }).finally(()=>{this.stoppingChild=null;});
+    return this.stoppingChild;
   }
 }
-module.exports={LocalModel,ENDPOINT,MODEL};
+module.exports={LocalModel,ENDPOINT,MODEL,START_TIMEOUT};

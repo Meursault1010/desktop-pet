@@ -26,6 +26,46 @@ async function raiseSelectionPopup(nativeHandle){
  const result=await query(executable(),['raise-popup',String(hwnd),String(process.pid)]);
  return result.raised===true;
 }
+async function captureMonitor(point,nativeImage,{signal,launch=spawn,getExecutable=executable}={}){
+ signal?.throwIfAborted();
+ if(![point.x,point.y].every(Number.isSafeInteger))throw Error('截图坐标无效');
+ const maxBytes=64*1024*1024;
+ const pngSignature=Buffer.from([137,80,78,71,13,10,26,10]);
+ const png=await new Promise((resolve,reject)=>{
+  const child=launch(getExecutable(),['capture-monitor',String(point.x),String(point.y)],{windowsHide:true,stdio:['ignore','pipe','ignore']});
+  const chunks=[];
+  let size=0,settled=false;
+  const finish=(error,value)=>{
+   if(settled)return;
+   settled=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);
+   chunks.length=0;
+   if(error){child.kill();reject(error);}else resolve(value);
+  };
+  const abort=()=>finish(signal.reason instanceof Error?signal.reason:new DOMException('屏幕截图已取消','AbortError'));
+  const timer=setTimeout(()=>finish(Error('屏幕截图超时')),8000);
+  signal?.addEventListener('abort',abort,{once:true});
+  child.stdout.on('data',chunk=>{
+   if(settled)return;
+   size+=chunk.length;
+   if(size>maxBytes){finish(Error('屏幕截图过大'));return;}
+   chunks.push(chunk);
+  });
+  child.stdout.once('error',()=>finish(Error('屏幕截图无法读取')));
+  child.once('error',()=>finish(Error('屏幕截图组件不可用')));
+  child.once('close',code=>{
+   if(settled)return;
+   if(code!==0||size<pngSignature.length){finish(Error('无法截取当前屏幕'));return;}
+   const result=Buffer.concat(chunks,size);
+   if(!result.subarray(0,pngSignature.length).equals(pngSignature)){finish(Error('屏幕截图格式无效'));return;}
+   finish(null,result);
+  });
+  if(signal?.aborted)abort();
+ });
+ signal?.throwIfAborted();
+ const image=nativeImage.createFromBuffer(png);
+ if(image.isEmpty())throw Error('无法读取屏幕截图');
+ return image;
+}
 class SelectionWatcher extends EventEmitter {
  constructor({exclude=()=>[],suppressClipboard=()=>{},launch=spawn,read=query,getExecutable=executable}={}){super();Object.assign(this,{exclude,suppressClipboard,launch,read,getExecutable});this.generation=0;}
  start(){
@@ -73,4 +113,4 @@ class SelectionWatcher extends EventEmitter {
  }
  stop(){this.generation++;this.queued=null;this.child?.kill();this.child=null;}
 }
-module.exports={SelectionWatcher,query,executable,raiseSelectionPopup};
+module.exports={SelectionWatcher,query,executable,raiseSelectionPopup,captureMonitor};

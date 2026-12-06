@@ -123,6 +123,21 @@ class ProtocolTests(unittest.TestCase):
                       and message['state']['status'] == '已隐藏')
         self.assertIsNone(self.request('get_preview_frame')['frame'])
 
+    def test_overview_preview_pauses_without_interrupting_state_or_appearance(self):
+        self.assertFalse(self.request('set_overview_preview', {'enabled': 1})['ok'])
+        self.assertTrue(self.request('set_overview_preview', {'enabled': False})['ok'])
+        self.assertTrue(self.request('play_action', {'action_id': 'wave', 'loop': True})['ok'])
+        state = self.request('get_state')
+        self.assertNotIn('preview', state)
+        self.assertTrue(state['state']['visible'])
+        self.assertNotIn('preview', self.request('get_preview_frame'))
+        self.process.stdin.write(json.dumps({'id': 'resume', 'name': 'set_overview_preview',
+                                             'payload': {'enabled': True}}) + '\n')
+        self.process.stdin.flush()
+        update = self.wait_for(lambda message: 'preview' in message)
+        self.assertEqual(update['name'], 'state_changed')
+        self.assertTrue(update['preview'].startswith('data:image/png;base64,'))
+
     def test_shutdown_and_restart_persistence(self):
         self.request('set_preference', {'key': 'size', 'value': 125})
         self.request('set_preference', {'key': 'quiet', 'value': True})

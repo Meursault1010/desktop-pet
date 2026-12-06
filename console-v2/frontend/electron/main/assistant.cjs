@@ -51,6 +51,7 @@ class Assistant {
     this.reasoningEffort=config.value.reasoningEffort||'auto';
     this.apiKey=config.key;
     this.ensureReady=config.ensureReady;
+    this.acquireModel=config.acquireModel;
     this.allowRemoteAttachments=config.allowRemoteAttachments===true;
     this.connectionConfigured=config.connectionConfigured===true;
     this.configured=true;
@@ -58,9 +59,13 @@ class Assistant {
   }
   headers(){return this.apiKey?{Authorization:'Bearer '+this.apiKey}:{};}
   async models(signal){
+    const release=this.acquireModel?.(this.endpoint);
+    try{return await this.listModels(signal);}finally{release?.();}
+  }
+  async listModels(signal){
     const revision=this.configurationRevision,requestedEndpoint=this.endpoint;
     const localDefault=!this.connectionConfigured&&!this.apiKey&&[ENDPOINT,'http://127.0.0.1:1234/v1'].includes(requestedEndpoint);
-    await this.ensureReady?.(requestedEndpoint);
+    await this.ensureReady?.(requestedEndpoint,signal);
     signal?.throwIfAborted();
     let response,connectedEndpoint=requestedEndpoint;
     for(const endpoint of [...new Set(localDefault?[requestedEndpoint,ENDPOINT,'http://127.0.0.1:1234/v1']:[requestedEndpoint])]){
@@ -140,9 +145,10 @@ class Assistant {
     if(approval)this.attachmentApprovals.delete(attachmentApproval);
     const controller=new AbortController();this.active=controller;
     const timer=setTimeout(()=>controller.abort(),180000);
+    const release=this.acquireModel?.(this.endpoint);
     let raw='',reasoning=false,answer='',truncated=false;
     try{
-      await this.ensureReady?.(this.endpoint);
+      await this.ensureReady?.(this.endpoint,controller.signal);
       controller.signal.throwIfAborted();
       const system=[this.systemPrompt+(this.systemPrompt===PERSONA&&this.workbenchContext?String.fromCharCode(10)+'用户补充人设与记忆：'+this.workbenchContext:'')+(this.systemPrompt===PERSONA?'\n'+routineContext():'')].filter(Boolean).join('\n\n');
       if(hasAttachments&&remote&&(!this.allowRemoteAttachments||approval?.endpoint!==this.endpoint||this.attachmentFingerprint(approval.ids)!==approval.fingerprint))throw new Error('云端附件授权或内容已变化，已取消发送。请重新检查后再试。');
@@ -180,7 +186,7 @@ class Assistant {
       if(truncated&&this.strictCompletion)throw Error('译文达到模型长度上限，请缩小选区后重试。');
       return {text:answer.trim()};
     }catch(error){if(controller.signal.aborted)throw new Error('回复已停止或等待超时');throw error;}
-    finally{clearTimeout(timer);controller.abort();if(this.active===controller)this.active=null;}
+    finally{clearTimeout(timer);controller.abort();release?.();if(this.active===controller)this.active=null;}
   }
 }
 module.exports={Assistant,validateMessages,visibleAnswer,PERSONA,MODEL_HINT,routineContext};

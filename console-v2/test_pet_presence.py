@@ -91,6 +91,7 @@ class PresenceIntegration(unittest.TestCase):
     def setUp(self):
         from pet import DesktopPet
         self.pet = DesktopPet()
+        self.pet.hide()
 
     def tearDown(self):
         self.pet.close()

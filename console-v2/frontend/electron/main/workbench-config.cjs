@@ -1,7 +1,8 @@
 'use strict';
 const fs=require('node:fs');
 const path=require('node:path');
-const defaults={theme:'mist',bubble:'mist',reduced:false,particles:true,buttonHints:true,persona:'',memory:'',shortcuts:{console:'Control+Alt+Y',visibility:'Control+Alt+H',translation:'Control+Alt+T',capture:'Control+Alt+O'}};
+const personaPreset=require('./persona-preset.json');
+const defaults={theme:'mist',bubble:'mist',reduced:false,particles:true,buttonHints:true,...personaPreset,shortcuts:{console:'Control+Alt+Y',visibility:'Control+Alt+H',translation:'Control+Alt+T',capture:'Control+Alt+O'}};
 const shortcutModifiers=new Map([
  ['ctrl','Control'],['control','Control'],['alt','Alt'],['shift','Shift'],
  ['commandorcontrol','Control'],['cmdorctrl','Control'],['altgr','AltGr'],

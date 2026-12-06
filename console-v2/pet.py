@@ -10,7 +10,7 @@ from pathlib import Path
 from functools import lru_cache
 
 from idle_animation import IdleAnimation, motion_phase
-from action_player import ActionPlayer, catalog
+from action_player import ActionPlayer, action_atlas_path, catalog
 from action_life_motion import ActionLifeMotion
 from action_inbetweens import prefetch, sample_pose
 from frame_alignment import offset_for as action_frame_offset
@@ -157,7 +157,13 @@ class PetAnimator:
         self.update_ambient(now)
         self.pet.dance_stage.advance(now)
 
-        previous = self.pet.status_text()
+        jump_finished = state.jump_started is not None and now - state.jump_started >= 0.65
+        action = state.action_player.action
+        movement_changes_status = (state.walking or state.physics.active
+                                   or state.travel_target is not None or state.roll_path is not None
+                                   or jump_finished
+                                   or (action is not None and action.get('lazy_roll')))
+        previous = self.pet.status_text() if movement_changes_status else None
         if state.sleep.transitioning:
             state.walking = False
         elif self.pet.presence.active:
@@ -176,10 +182,11 @@ class PetAnimator:
         else:
             state.walking = False
 
-        if state.jump_started is not None and now - state.jump_started >= 0.65:
+        if jump_finished:
             state.jump_started = None
-        self.pet.update()
-        if previous != self.pet.status_text():
+        if self.pet.isVisible():
+            self.pet.update()
+        if previous is not None and previous != self.pet.status_text():
             self.pet.state_changed.emit()
 
     def advance_roll(self, now):
@@ -451,11 +458,7 @@ class PetRenderer:
         # Never recycle an already mixed image: repeated input must not leave
         # an exponentially decaying trail of earlier poses.
         self.last_image = raw_image
-        displayed = QImage(image.size(), image.format())
-        displayed.setDevicePixelRatio(image.devicePixelRatio())
-        displayed.fill(Qt.GlobalColor.transparent)
-        display = QPainter(displayed)
-        dx, dy, angle, scale_x, scale_y, shear = 0., 0., 0., 1., 1., 0.
+        dx, dy, angle, scale_x, scale_y = 0., 0., 0., 1., 1.
         if state.music:
             mx, my, tilt = state.music.transform(now)
             dx += mx
@@ -470,15 +473,21 @@ class PetRenderer:
             angle += lean
             scale_x *= sx
             scale_y *= sy
-        display.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        pivot = 105 if state.physics.active and state.physics.flying else 178
-        display.translate(90+dx, pivot+dy)
-        display.rotate(angle)
-        display.shear(shear, 0)
-        display.scale(scale_x, scale_y)
-        display.translate(-90, -pivot)
-        display.drawImage(0, 0, image)
-        display.end()
+        # The pose is already display-ready without music, hover or physics transforms.
+        displayed = image
+        if (dx, dy, angle, scale_x, scale_y) != (0., 0., 0., 1., 1.):
+            displayed = QImage(image.size(), image.format())
+            displayed.setDevicePixelRatio(image.devicePixelRatio())
+            displayed.fill(Qt.GlobalColor.transparent)
+            display = QPainter(displayed)
+            display.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            pivot = 105 if state.physics.active and state.physics.flying else 178
+            display.translate(90+dx, pivot+dy)
+            display.rotate(angle)
+            display.scale(scale_x, scale_y)
+            display.translate(-90, -pivot)
+            display.drawImage(0, 0, image)
+            display.end()
         self.last_display_image = displayed
         painter.drawImage(0, 0, displayed)
         return displayed
@@ -656,9 +665,8 @@ class PetRenderer:
     @lru_cache(maxsize=1)
     def interaction_atlases():
         # These must survive ordinary action-atlas LRU eviction. The first
-        # frame after release cannot afford PNG I/O and decoding.
-        folder=Path(__file__).resolve().parent/'assets/actions'
-        return {key:QPixmap(str(folder/key/'atlas.png')) for key in
+        # frame after release cannot afford atlas I/O and decoding.
+        return {key:QPixmap(str(action_atlas_path(key))) for key in
                 ('throw-flight','impact-left','impact-right','impact-ceiling','impact-floor')}
 
     @staticmethod
@@ -673,7 +681,7 @@ class PetRenderer:
         if pinned is not None:return pinned
         pinned=PetRenderer.click_atlases.get(action_id)
         if pinned is not None:return pinned
-        return QPixmap(str(Path(__file__).resolve().parent / 'assets/actions' / action_id / 'atlas.png'))
+        return QPixmap(str(action_atlas_path(action_id)))
 
     click_atlases = {}
 
@@ -684,8 +692,7 @@ class PetRenderer:
         # the response back into a cold decode.
         if action_id in PetRenderer.click_atlases:
             return
-        path=Path(__file__).resolve().parent/'assets/actions'/action_id/'atlas.png'
-        pixmap=QPixmap(str(path))
+        pixmap=QPixmap(str(action_atlas_path(action_id)))
         if not pixmap.isNull():
             PetRenderer.click_atlases[action_id]=pixmap
 

@@ -1,6 +1,7 @@
 'use strict';
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
+const {EventEmitter,once}=require('node:events');
 const {LocalModel,ENDPOINT,MODEL}=require('../main/local-model.cjs');
 test('reuses a ready local Qwen without spawning or stopping another process',async()=>{
   let spawned=false;
@@ -22,7 +23,6 @@ test('shutdown prevents a later lazy restart',async()=>{
 });
 
 test('stop terminates owned inference and resume can start again',async()=>{
-  const {EventEmitter}=require('node:events');
   const runtime=new LocalModel({root:'missing'});
   const child=new EventEmitter();let killed=false;
   child.kill=()=>{killed=true;queueMicrotask(()=>{runtime.child=null;child.emit('close',0);});};
@@ -30,6 +30,42 @@ test('stop terminates owned inference and resume can start again',async()=>{
   await assert.rejects(runtime.ensure());
   let starts=0;runtime.start=async()=>{starts++;};
   await runtime.resume();assert.equal(starts,1);assert.equal(runtime.stopped,false);
+});
+test('idle release waits for all requests and an overlapping wake waits for process exit',async()=>{
+  const runtime=new LocalModel({root:'missing',idleTimeout:15});
+  const child=new EventEmitter();
+  child.kill=()=>child.emit('kill');
+  runtime.child=child;
+  runtime.setIdleUnload(true);
+  const releaseChat=runtime.acquire();
+  const releaseTranslation=runtime.acquire();
+  releaseChat();
+  assert.equal(runtime.idleTimer,null);
+  const idleTermination=once(child,'kill',{signal:AbortSignal.timeout(1000)});
+  const keepTestAlive=setTimeout(()=>{},1000);
+  try{
+    releaseTranslation();
+    await idleTermination;
+    let started=false;
+    runtime.start=async()=>{started=true;};
+    const wake=runtime.ensure();
+    assert.equal(started,false);
+    runtime.child=null;
+    child.emit('close',0);
+    await wake;
+    assert.equal(started,true);
+    assert.equal(runtime.stopped,false);
+    await runtime.stop();
+  }finally{clearTimeout(keepTestAlive);}
+});
+test('canceling one request does not abort a shared model warmup',async()=>{
+  const runtime=new LocalModel({root:'missing'});
+  let complete;runtime.start=()=>new Promise(resolve=>{complete=resolve;});
+  const controller=new AbortController();
+  const canceled=runtime.waitUntilReady(controller.signal);
+  const other=runtime.waitUntilReady();
+  controller.abort();await assert.rejects(canceled,{name:'AbortError'});
+  complete();await other;
 });
 test('builtin preference defaults off, persists, and survives endpoint saves',async()=>{
   const fs=require('node:fs'),os=require('node:os'),path=require('node:path');

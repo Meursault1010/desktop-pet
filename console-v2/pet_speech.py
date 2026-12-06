@@ -136,10 +136,13 @@ class SpeechBubble(QWidget):
         dt = max(0., min(.15, now-self.last_tick))
         self.last_tick = now
         if not self.available():
-            self.timer.setInterval(200)
-            self.hide()
+            if self.timer.interval() != 200:
+                self.timer.setInterval(200)
+            if self.isVisible():
+                self.hide()
             return
-        self.timer.setInterval(40)
+        if self.timer.interval() != 40:
+            self.timer.setInterval(40)
         if not self.parts:
             state = self.pet.state
             if (now >= self.next_ambient and not self.pet.preferences.quiet

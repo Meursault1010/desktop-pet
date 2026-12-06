@@ -24,6 +24,7 @@ contextBridge.exposeInMainWorld('yukiHost',Object.freeze({
   desktopSnapshot:()=>ipcRenderer.invoke('yuki:desktop-snapshot'),
   desktopAction:input=>ipcRenderer.invoke('yuki:desktop-action',input),
   builtinModelSet:enabled=>ipcRenderer.invoke('yuki:builtin-model-set',enabled),
+  builtinIdleUnloadSet:enabled=>ipcRenderer.invoke('yuki:builtin-idle-unload-set',enabled),
   modelConfig:()=>ipcRenderer.invoke('yuki:model-config'),
   modelConfigSet:input=>ipcRenderer.invoke('yuki:model-config-set',input),
   modelTest:input=>ipcRenderer.invoke('yuki:model-test',input),

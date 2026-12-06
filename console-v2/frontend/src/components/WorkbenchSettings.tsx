@@ -76,6 +76,8 @@ export function BubbleSettings(){const [style,setStyle]=useState('mist'),[messag
 export function BuiltinModelSettings(){
   const [enabled,setEnabled]=useState(false),[loaded,setLoaded]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState('');
   const [importing,setImporting]=useState(false);
+  const [idleUnload,setIdleUnload]=useState(false);
+  const [savingIdleUnload,setSavingIdleUnload]=useState(false);
   useEffect(()=>{
     let live=true,timer:ReturnType<typeof setTimeout>;
     async function read(){
@@ -83,6 +85,7 @@ export function BuiltinModelSettings(){
         const c=await host?.modelConfig?.();
         if(!live||!c)return;
         setEnabled(c.builtinEnabled===true);setLoaded(true);setImporting(c.builtinImporting===true);
+        setIdleUnload(c.builtinIdleUnload===true);
         if(c.builtinImportError)setError(c.builtinImportError);
         if(c.builtinImporting)timer=setTimeout(()=>void read(),600);
       }catch{if(live){setImporting(false);setError('无法读取内置模型状态。');}}
@@ -97,5 +100,24 @@ export function BuiltinModelSettings(){
     catch(e){setError(String(e instanceof Error?e.message:e));const c=await host.modelConfig?.().catch(()=>null);if(c)setEnabled(c.builtinEnabled===true);}
     finally{setBusy(false);}
   }
-  return <section className="content-section"><h2>内置模型与性能</h2><Toggle label="启用内置模型" description="启用本地 Qwen 模型。首次使用时可选择模型分卷所在文件夹。" checked={enabled} disabled={!loaded||busy||importing||!host?.builtinModelSet} onChange={v=>void change(v)}/>{(busy||importing)&&<p role="status" className="muted">{importing?'正在合并、校验或启动内置模型…':enabled?'正在停止模型…':'正在准备模型，首次开启可能需要一些时间…'}</p>}{error&&<p role="alert" className="save-error">{error}</p>}{message&&<p role="status" className="muted">{message}</p>}</section>;
+  async function changeIdleUnload(value:boolean){
+    if(!host?.builtinIdleUnloadSet)return;
+    setSavingIdleUnload(true);setError('');setMessage('');
+    try{
+      const config=await host.builtinIdleUnloadSet(value);
+      setIdleUnload(config.builtinIdleUnload===true);
+    }catch(error){
+      setError(error instanceof Error?error.message:String(error));
+    }finally{
+      setSavingIdleUnload(false);
+    }
+  }
+  return <section className="content-section">
+    <h2>内置模型与性能</h2>
+    <Toggle label="启用内置模型" description="启用本地 Qwen 模型。首次使用时可选择模型分卷所在文件夹。" checked={enabled} disabled={!loaded||busy||importing||savingIdleUnload||!host?.builtinModelSet} onChange={v=>void change(v)}/>
+    <Toggle label="空闲时释放模型内存" description="内置模型空闲 5 分钟后释放内存，下次使用时自动加载，首次响应可能稍慢。" checked={idleUnload} disabled={!loaded||!enabled||busy||importing||savingIdleUnload||!host?.builtinIdleUnloadSet} pending={savingIdleUnload} onChange={v=>void changeIdleUnload(v)}/>
+    {(busy||importing)&&<p role="status" className="muted">{importing?'正在合并、校验或启动内置模型…':enabled?'正在停止模型…':'正在准备模型，首次开启可能需要一些时间…'}</p>}
+    {error&&<p role="alert" className="save-error">{error}</p>}
+    {message&&<p role="status" className="muted">{message}</p>}
+  </section>;
 }

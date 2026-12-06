@@ -30,6 +30,7 @@ class ModelConfig {
     this.connectionConfigured=false;
     this.translation={mode:'system',provider:'local',endpoint:'http://127.0.0.1:1235/v1',model:'',reasoningEffort:'auto',key:''};
     this.builtinEnabled=false;this.allowRemoteAttachments=false;this.key='';this.profiles=[];this.encryptionAvailable=false;this.secretUnavailable=false;this.configUnavailable=false;
+    this.builtinIdleUnload=false;
     this.ready=this.load();
   }
   async load(){
@@ -38,6 +39,7 @@ class ModelConfig {
     try{raw=await fs.readFile(this.file,'utf8');}catch(error){if(error.code==='ENOENT')return this;this.configUnavailable=true;return this;}
     try{saved=JSON.parse(raw);}catch{this.configUnavailable=true;return this;}
     this.builtinEnabled=saved.builtinEnabled===true;
+    this.builtinIdleUnload=saved.builtinIdleUnload===true;
     this.allowRemoteAttachments=saved.allowRemoteAttachments===true;
     try{this.value={endpoint:endpoint(saved.endpoint),model:checkedModel(saved.model),reasoningEffort:reasoningEffort(saved.reasoningEffort)};}catch{}
     const decrypt=async secret=>{
@@ -68,7 +70,7 @@ class ModelConfig {
     const secret=await this.secret(this.key);
     const translation={mode:this.translation.mode,provider:this.translation.provider,endpoint:this.translation.endpoint,model:this.translation.model,reasoningEffort:this.translation.reasoningEffort,secret:await this.secret(this.translation.key)};
     const profiles=await Promise.all(this.profiles.map(async profile=>({id:profile.id,name:profile.name,endpoint:profile.endpoint,model:profile.model,reasoningEffort:profile.reasoningEffort,secret:await this.secret(profile.key)})));
-    return {...this.value,connectionConfigured:this.connectionConfigured,secret,builtinEnabled:this.builtinEnabled,allowRemoteAttachments:this.allowRemoteAttachments,translation,profiles};
+    return {...this.value,connectionConfigured:this.connectionConfigured,secret,builtinEnabled:this.builtinEnabled,builtinIdleUnload:this.builtinIdleUnload,allowRemoteAttachments:this.allowRemoteAttachments,translation,profiles};
   }
   async persist(){
     await this.ready;
@@ -79,7 +81,7 @@ class ModelConfig {
     const temp=`${this.file}.${process.pid}.${randomUUID()}.tmp`;
     try{await fs.writeFile(temp,data,{encoding:'utf8',mode:0o600});await fs.rename(temp,this.file);}catch(error){await fs.rm(temp,{force:true}).catch(()=>{});throw error;}
   }
-  snapshot(){return {...this.value,builtinEnabled:this.builtinEnabled,allowRemoteAttachments:this.allowRemoteAttachments,keyPresent:!!this.key,keyPersistent:this.encryptionAvailable,secretUnavailable:this.secretUnavailable,configUnavailable:this.configUnavailable,translation:{mode:this.translation.mode,provider:this.translation.provider,endpoint:this.translation.endpoint,model:this.translation.model,reasoningEffort:this.translation.reasoningEffort,keyPresent:!!this.translation.key},profiles:this.profiles.map(({id,name,endpoint,model,reasoningEffort,key})=>({id,name,endpoint,model,reasoningEffort,keyPresent:!!key}))};}
+  snapshot(){return {...this.value,builtinEnabled:this.builtinEnabled,builtinIdleUnload:this.builtinIdleUnload,allowRemoteAttachments:this.allowRemoteAttachments,keyPresent:!!this.key,keyPersistent:this.encryptionAvailable,secretUnavailable:this.secretUnavailable,configUnavailable:this.configUnavailable,translation:{mode:this.translation.mode,provider:this.translation.provider,endpoint:this.translation.endpoint,model:this.translation.model,reasoningEffort:this.translation.reasoningEffort,keyPresent:!!this.translation.key},profiles:this.profiles.map(({id,name,endpoint,model,reasoningEffort,key})=>({id,name,endpoint,model,reasoningEffort,keyPresent:!!key}))};}
   async setTranslation(input){
     await this.ready;
     if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!['mode','provider','endpoint','model','reasoningEffort','apiKey','clearKey'].includes(k)))throw new Error('翻译模型配置无效');
@@ -91,6 +93,15 @@ class ModelConfig {
     const previous=this.translation;this.translation={...value,key};try{await this.persist();}catch(error){this.translation=previous;throw error;}return this.snapshot();
   }
   async setBuiltinEnabled(enabled){await this.ready;if(typeof enabled!=='boolean')throw Error('内置模型开关无效');const previous=this.builtinEnabled;this.builtinEnabled=enabled;try{await this.persist();}catch(error){this.builtinEnabled=previous;throw error;}return this.snapshot();}
+  async setBuiltinIdleUnload(enabled){
+    await this.ready;
+    if(typeof enabled!=='boolean')throw Error('内置模型空闲回收开关无效');
+    if(enabled===this.builtinIdleUnload)return this.snapshot();
+    const previous=this.builtinIdleUnload;
+    this.builtinIdleUnload=enabled;
+    try{await this.persist();}catch(error){this.builtinIdleUnload=previous;throw error;}
+    return this.snapshot();
+  }
   async setRemoteAttachments(enabled){await this.ready;if(typeof enabled!=='boolean')throw Error('附件授权开关无效');const previous=this.allowRemoteAttachments;this.allowRemoteAttachments=enabled;try{await this.persist();}catch(error){this.allowRemoteAttachments=previous;throw error;}return this.snapshot();}
   async set(input){
     await this.ready;
@@ -105,25 +116,31 @@ class ModelConfig {
     if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!['endpoint','model','apiKey'].includes(k)))throw new Error('连接测试参数无效');
     const target=endpoint(input.endpoint),model=checkedModel(input.model),supplied=checkedKey(input.apiKey);
     const key=supplied||(target===this.value.endpoint?this.key:'');
-    const response=await fetchImpl(target+'/models',{headers:modelListHeaders(target,key),signal:AbortSignal.timeout(12000),redirect:'error'}).catch(()=>{throw new Error('无法连接服务，请检查地址、网络和服务状态');});
-    if(!response.ok){
-      if([404,405].includes(response.status))return {endpoint:target,models:model?[model]:[],listingAvailable:false,keyVerified:false,modelListed:null,message:'服务未提供模型列表，密钥尚未验证；请按服务文档填写模型 ID 后保存。'};
-      if(response.status===401||response.status===403)throw new Error('服务拒绝访问，请检查 API 密钥和账号权限');
-      throw new Error(`模型服务返回 ${response.status}，请检查服务地址`);
+    const release=this.acquireModel?.(target);
+    try{
+      await this.ensureReady?.(target);
+      const response=await fetchImpl(target+'/models',{headers:modelListHeaders(target,key),signal:AbortSignal.timeout(12000),redirect:'error'}).catch(()=>{throw new Error('无法连接服务，请检查地址、网络和服务状态');});
+      if(!response.ok){
+        if([404,405].includes(response.status))return {endpoint:target,models:model?[model]:[],listingAvailable:false,keyVerified:false,modelListed:null,message:'服务未提供模型列表，密钥尚未验证；请按服务文档填写模型 ID 后保存。'};
+        if(response.status===401||response.status===403)throw new Error('服务拒绝访问，请检查 API 密钥和账号权限');
+        throw new Error(`模型服务返回 ${response.status}，请检查服务地址`);
+      }
+      const payload=await response.json().catch(()=>null);
+      if(!payload||!Array.isArray(payload.data))throw new Error('服务已响应，但没有返回可识别的模型列表');
+      const models=[...new Set(payload.data.map(item=>item?.id).filter(id=>typeof id==='string'&&id.length>0&&id.length<=300&&!/embed/i.test(id)))];
+      const modelListed=model?models.includes(model):null;
+      const local=['127.0.0.1','localhost','[::1]'].includes(new URL(target).hostname);
+      const localCount=models.length;
+      if(model&&!modelListed)models.unshift(model);
+      if(local&&!key){
+        const message=modelListed===false?'连接成功，但填写的模型 ID 不在列表中。请核对后再保存。'
+          :localCount?`已读取 ${localCount} 个模型。`:'未读取到模型，请先在本地服务中加载模型。';
+        return {endpoint:target,models,listingAvailable:true,keyVerified:false,modelListed,message};
+      }
+      return {endpoint:target,models,listingAvailable:true,keyVerified:!!key,modelListed,message:!models.length?`服务已响应，但没有返回可用模型。${key?'API 密钥已被服务接受。':'本次未使用 API 密钥，尚未验证密钥。'}请按服务商文档填写模型 ID。`:modelListed===false?'连接成功，但填写的模型 ID 不在列表中；它可能是服务端别名，请核对权限后再保存。':!key?'服务已响应并读取模型；本次没有使用 API 密钥，因此尚未验证密钥。':`连接成功，读取到 ${models.length-(modelListed===false?1:0)} 个模型，API 密钥已被服务接受。`};
+    }finally{
+      release?.();
     }
-    const payload=await response.json().catch(()=>null);
-    if(!payload||!Array.isArray(payload.data))throw new Error('服务已响应，但没有返回可识别的模型列表');
-    const models=[...new Set(payload.data.map(item=>item?.id).filter(id=>typeof id==='string'&&id.length>0&&id.length<=300&&!/embed/i.test(id)))];
-    const modelListed=model?models.includes(model):null;
-    const local=['127.0.0.1','localhost','[::1]'].includes(new URL(target).hostname);
-    const localCount=models.length;
-    if(model&&!modelListed)models.unshift(model);
-    if(local&&!key){
-      const message=modelListed===false?'连接成功，但填写的模型 ID 不在列表中。请核对后再保存。'
-        :localCount?`已读取 ${localCount} 个模型。`:'未读取到模型，请先在本地服务中加载模型。';
-      return {endpoint:target,models,listingAvailable:true,keyVerified:false,modelListed,message};
-    }
-    return {endpoint:target,models,listingAvailable:true,keyVerified:!!key,modelListed,message:!models.length?`服务已响应，但没有返回可用模型。${key?'API 密钥已被服务接受。':'本次未使用 API 密钥，尚未验证密钥。'}请按服务商文档填写模型 ID。`:modelListed===false?'连接成功，但填写的模型 ID 不在列表中；它可能是服务端别名，请核对权限后再保存。':!key?'服务已响应并读取模型；本次没有使用 API 密钥，因此尚未验证密钥。':`连接成功，读取到 ${models.length-(modelListed===false?1:0)} 个模型，API 密钥已被服务接受。`};
   }
   async saveProfile(input){
     await this.ready;

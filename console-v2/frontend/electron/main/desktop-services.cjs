@@ -5,6 +5,7 @@ const crypto=require('node:crypto');
 const os=require('node:os');
 const {spawn}=require('node:child_process');
 const {pinyin}=require('pinyin-pro');
+const {executable}=require('./selection.cjs');
 
 const CLIPBOARD_PREVIEW=240,CLIPBOARD_LIMIT=256000;
 function localDateKey(timestamp){const value=new Date(timestamp);return `${value.getFullYear()}-${String(value.getMonth()+1).padStart(2,'0')}-${String(value.getDate()).padStart(2,'0')}`;}
@@ -58,10 +59,11 @@ async function weather(city,fetchImpl=fetch){
 }
 
 class DesktopServices {
-  constructor({app,clipboard,powerMonitor,react,fetchImpl=fetch,log=()=>{},spawnImpl=spawn}){
-    Object.assign(this,{app,clipboard,powerMonitor,react,fetchImpl,log,spawnImpl});
+  constructor({app,clipboard,powerMonitor,react,fetchImpl=fetch,log=()=>{},spawnImpl=spawn,systemHelper=executable}){
+    Object.assign(this,{app,clipboard,powerMonitor,react,fetchImpl,log,spawnImpl,systemHelper});
     this.failures={};this.history=new ClipboardHistory();this.events=[];this.media={available:false};
-    this.cpuPrevious=null;this.system={cpu:0,memoryUsed:os.totalmem()-os.freemem(),memoryTotal:os.totalmem()};this.sampleSystem();
+    this.cpuPrevious=null;this.system={cpu:0,memoryUsed:os.totalmem()-os.freemem(),memoryTotal:os.totalmem()};
+    this.systemVisible=false;this.suspended=false;this.systemTimer=null;
     this.battery={available:false};this.drives=[];this.drivesInitialized=false;this.timers=[];this.watchers=[];this.pending=new Map();this.seen=new Map();this.weather=null;this.city='';this.weatherAt=0;this.weatherBusy=null;
     this.inbox=path.join(app.getPath('userData'),'events');fs.mkdirSync(this.inbox,{recursive:true});
     this.settingsPath=path.join(app.getPath('userData'),'desktop.json');
@@ -107,7 +109,7 @@ class DesktopServices {
     this.changed();
   }
   // The fallback cadence lives here so it can be asserted without arming real timers.
-  pollerSpecs(){return [['系统采样',3000,()=>this.sampleSystem()],['剪贴板',2000,()=>this.readClipboard()],['下载目录兜底',20000,()=>this.scanDownloads()],['收件箱兜底',20000,()=>this.scanInbox()]];}
+  pollerSpecs(){return [['剪贴板',2000,()=>this.readClipboard()],['下载目录兜底',20000,()=>this.scanDownloads()],['收件箱兜底',20000,()=>this.scanInbox()]];}
   start(){
     if(this.started)return;this.started=true;
     // Slow fallbacks only: the clipboard and the two folders now report changes through
@@ -115,30 +117,72 @@ class DesktopServices {
     this.pollers=this.pollerSpecs();
     // Observe changes after launch; never ingest the pre-existing clipboard.
     void this.readClipboardBaseline();
-    this.arm();this.watch();
+    this.arm();this.watch();this.syncSystemSampler();
     this.onAC=()=>this.event('charging','接上电源了。');this.powerMonitor.on('on-ac',this.onAC);
-    this.rest=()=>{this.disarm();for(const watcher of this.watchers)watcher.close();this.watchers=[];};
+    this.rest=()=>{this.suspended=true;this.syncSystemSampler();this.disarm();for(const watcher of this.watchers)watcher.close();this.watchers=[];};
     this.wake=()=>{
-      if(!this.started)return;this.arm();this.watch();
+      if(!this.started)return;this.suspended=false;this.syncSystemSampler();this.arm();this.watch();
       try{this.scanDownloads();this.scanInbox();}catch(error){this.fail('唤醒扫描',error);}
       void this.readClipboard().catch(error=>this.fail('剪贴板',error));
     };
     for(const [name,handler] of [['lock-screen',this.rest],['suspend',this.rest],['unlock-screen',this.wake],['resume',this.wake]])this.powerMonitor.on(name,handler);
-    if(process.platform==='win32'){
-      this.worker=this.spawnImpl('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(__dirname,'windows-status.ps1')],{windowsHide:true,stdio:['ignore','pipe','pipe']});
-      let buffer='';this.worker.stdout.setEncoding('utf8');this.worker.stdout.on('data',chunk=>{
-        buffer+=chunk;if(buffer.length>65536){buffer='';this.fail('电源监听输出',Error('状态行超长，已丢弃缓冲'));return;}
-        const lines=buffer.split('\n');buffer=lines.pop();for(const line of lines){
-          let value=null;try{value=JSON.parse(line);}catch(error){this.fail('电源监听解析',error);continue;}
-          const before=JSON.stringify([this.battery,this.drives]);
-          this.battery=value.battery;
-          if(this.drivesInitialized){for(const drive of value.drives||[])if(!this.drives.includes(drive))this.event('usb',`发现新的 U 盘：${drive}`);}
-          this.drives=value.drives||[];this.drivesInitialized=true;
-          if(before!==JSON.stringify([this.battery,this.drives]))this.changed();
-        }
-      });
-      this.worker.stderr.resume();this.worker.on('error',error=>this.fail('电源监听进程',error));
+    if(process.platform==='win32')this.startDeviceMonitor();
+  }
+  startDeviceMonitor(native=true){
+    const fallback=()=>{if(this.started&&native)this.startDeviceMonitor(false);};
+    let child;
+    try{
+      const [command,args]=native?[this.systemHelper(),['watch-system',String(process.pid)]]:
+        ['powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(__dirname,'windows-status.ps1')]];
+      child=this.spawnImpl(command,args,{windowsHide:true,stdio:['ignore','pipe','pipe']});
+    }catch(error){this.fail('电源监听进程',error);fallback();return;}
+    this.worker=child;
+    const failed=error=>{
+      if(this.worker!==child)return;
+      this.worker=null;clearTimeout(this.deviceReadyTimer);this.deviceReadyTimer=null;
+      this.fail('电源监听进程',error);child.kill();fallback();
+    };
+    if(native){
+      this.deviceReadyTimer=setTimeout(()=>failed(Error('设备监听未就绪')),4000);
+      this.deviceReadyTimer.unref();
     }
+    let buffer='';child.stdout.setEncoding('utf8');child.stdout.on('data',chunk=>{
+      if(this.worker!==child)return;
+      buffer+=chunk;if(buffer.length>65536){buffer='';this.fail('电源监听输出',Error('状态行超长，已丢弃缓冲'));return;}
+      const lines=buffer.split('\n');buffer=lines.pop();
+      for(const line of lines){
+        try{
+          const value=JSON.parse(line);
+          if(typeof value?.battery?.available!=='boolean'||!Array.isArray(value.drives)||value.drives.some(drive=>!/^[A-Z]:$/i.test(drive)))throw Error('设备状态格式无效');
+          clearTimeout(this.deviceReadyTimer);this.deviceReadyTimer=null;
+          this.applyDeviceStatus(value);
+        }catch(error){this.fail('电源监听解析',error);}
+      }
+    });
+    child.stderr.resume();child.on('error',failed);
+    child.on('exit',code=>failed(Error(`设备监听已退出（${code}）`)));
+  }
+  applyDeviceStatus({battery,drives}){
+    const previous=this.drives;
+    const changed=JSON.stringify([this.battery,previous])!==JSON.stringify([battery,drives]);
+    this.battery=battery;this.drives=drives;
+    if(this.drivesInitialized){for(const drive of drives)if(!previous.includes(drive))this.event('usb',`发现新的 U 盘：${drive}`);}
+    this.drivesInitialized=true;
+    if(changed)this.changed();
+  }
+  setSystemVisible(visible){
+    if(visible===this.systemVisible)return;
+    this.systemVisible=visible;this.syncSystemSampler();
+  }
+  syncSystemSampler(){
+    const active=this.started&&this.systemVisible&&!this.suspended;
+    if(!active){clearTimeout(this.systemTimer);this.systemTimer=null;this.cpuPrevious=null;return;}
+    if(this.systemTimer)return;
+    const sample=delay=>{
+      try{this.sampleSystem();}catch(error){this.fail('系统采样',error);}
+      if(this.started&&this.systemVisible&&!this.suspended)this.systemTimer=setTimeout(()=>sample(3000),delay);
+    };
+    sample(500);
   }
   arm(){
     if(this.timers.length||!this.started)return;
@@ -181,8 +225,9 @@ class DesktopServices {
         this.seen.set(name,fingerprint);this.pending.delete(name);this.event('download',`下载目录已就绪：${name}`);
       }else if(!prior||prior.size!==stat.size||prior.mtime!==stat.mtimeMs){this.pending.set(name,{size:stat.size,mtime:stat.mtimeMs,since:now});}
     }
-    for(const name of this.pending.keys())if(!names.includes(name))this.pending.delete(name);
-    for(const name of this.seen.keys())if(!names.includes(name))this.seen.delete(name);
+    const existing=new Set(names);
+    for(const name of this.pending.keys())if(!existing.has(name))this.pending.delete(name);
+    for(const name of this.seen.keys())if(!existing.has(name))this.seen.delete(name);
   }
   scanInbox(){
     for(const name of fs.readdirSync(this.inbox)){
@@ -199,11 +244,12 @@ class DesktopServices {
   sampleSystem(){
     const next=os.cpus().reduce((a,c)=>({idle:a.idle+c.times.idle,total:a.total+Object.values(c.times).reduce((x,y)=>x+y,0)}),{idle:0,total:0});
     const p=this.cpuPrevious,total=p?next.total-p.total:0;
-    const cpu=total>0?Math.max(0,Math.min(100,100*(1-(next.idle-p.idle)/total))):0,memoryUsed=os.totalmem()-os.freemem();
+    const memoryTotal=os.totalmem();
+    const cpu=total>0?Math.max(0,Math.min(100,100*(1-(next.idle-p.idle)/total))):this.system.cpu,memoryUsed=memoryTotal-os.freemem();
     // Rounding is deliberate: a nudge of one percent is noise, and pushing it would wake the
     // renderer every three seconds for nothing.
     const moved=Math.abs(cpu-this.system.cpu)>=2||Math.abs(memoryUsed-this.system.memoryUsed)>=33554432;
-    this.system={cpu,memoryUsed,memoryTotal:os.totalmem()};this.cpuPrevious=next;
+    this.system={cpu,memoryUsed,memoryTotal};this.cpuPrevious=next;
     if(moved)this.changed();
   }
   clipboardSnapshot(){return {clipboard:this.history.payload(),clipboardPaused:this.history.paused};}
@@ -241,10 +287,11 @@ class DesktopServices {
     return this.snapshot();
   }
   stop(){
-    this.started=false;this.disarm();
+    this.started=false;this.disarm();this.syncSystemSampler();
     for(const watcher of this.watchers)watcher.close();this.watchers=[];
     if(this.scanQueued){clearTimeout(this.scanQueued);this.scanQueued=null;}
-    this.worker?.kill();
+    clearTimeout(this.deviceReadyTimer);this.deviceReadyTimer=null;
+    const worker=this.worker;this.worker=null;worker?.kill();
     const monitor=[['on-ac',this.onAC],['lock-screen',this.rest],['suspend',this.rest],['unlock-screen',this.wake],['resume',this.wake]];
     for(const [name,handler] of monitor)if(handler)this.powerMonitor.removeListener(name,handler);
   }

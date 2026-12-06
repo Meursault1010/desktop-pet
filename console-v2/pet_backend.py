@@ -3,6 +3,7 @@ import argparse
 import base64
 from dataclasses import asdict
 import json
+import os
 import sys
 import time
 import re
@@ -67,7 +68,9 @@ class PetService(PetApplication):
         self.events = QTimer(self)
         self.events.setInterval(500)
         self.events.timeout.connect(self.publish)
-        self.preview_renderer = PetRenderer()
+        # Older hosts still receive preview snapshots without a subscription.
+        self.overview_preview_enabled = os.environ.get('PET_OVERVIEW_PREVIEW') != 'opt-in'
+        self.preview_renderer = None
         self.preview = None
         self.preview_token = None
 
@@ -76,8 +79,10 @@ class PetService(PetApplication):
         self.music.start()
         self.reader.start()
         self.events.start()
-        self.send({'type': 'ready', 'protocol': 1, 'state': self.snapshot(),
-                   'preview': self.ensure_preview()[0]})
+        ready = {'type': 'ready', 'protocol': 1, 'state': self.snapshot()}
+        if self.overview_preview_enabled:
+            ready['preview'] = self.ensure_preview()[0]
+        self.send(ready)
         if self.preferences.opacity > 0:
             self.pet.hide()
             self.pet.presence.reset(False)
@@ -300,6 +305,8 @@ class PetService(PetApplication):
         return self.preview, True
 
     def render_preview(self):
+        if self.preview_renderer is None:
+            self.preview_renderer = PetRenderer()
         state = self.pet.state
         now = time.monotonic()
         action = state.action_player.action
@@ -351,7 +358,7 @@ class PetService(PetApplication):
             return
         state = self.snapshot()
         comparable = {k: v for k, v in state.items() if k != 'revision'}
-        preview, preview_changed = self.ensure_preview()
+        preview, preview_changed = self.ensure_preview() if self.overview_preview_enabled else (None, False)
         changed = comparable != self.previous
         if not changed and not preview_changed:
             return
@@ -378,6 +385,16 @@ class PetService(PetApplication):
             payload = request.get('payload') or {}
             if not isinstance(payload, dict):
                 raise ValueError('参数格式不正确')
+            if command == 'set_overview_preview':
+                if set(payload) != {'enabled'} or type(payload['enabled']) is not bool:
+                    raise ValueError('总览预览状态无效')
+                self.overview_preview_enabled = payload['enabled']
+                if self.overview_preview_enabled:
+                    self.publish()
+                else:
+                    self.preview = self.preview_token = self.preview_renderer = None
+                self.send({'type': 'response', 'id': request_id, 'ok': True})
+                return
             if command == 'get_preview_frame':
                 if payload:
                     raise ValueError('参数无效')
@@ -542,7 +559,7 @@ class PetService(PetApplication):
                 raise ValueError('不支持的操作')
             self.publish()
             response = {'type': 'response', 'id': request_id, 'ok': True, 'state': self.snapshot()}
-            if command == 'get_state':
+            if command == 'get_state' and self.overview_preview_enabled:
                 response['preview'] = self.ensure_preview()[0]
             self.send(response)
             if command == 'shutdown':

@@ -3,6 +3,7 @@ import unittest
 from datetime import datetime
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
+from action_player import ActionPlayer
 from pet_sleep import (SleepCycle, sleep_time, SETTLE_SECONDS, WAKE_SECONDS,
                        WAKE_HOLD_SECONDS, MANIFEST)
 
@@ -11,7 +12,7 @@ class SleepTests(unittest.TestCase):
     def pet(self):
         cycle=SleepCycle()
         s=NS(sleep=cycle,physics=NS(active=False),edge_attachment=None,icon_sleep=None,
-             patrol=Mock(),music=Mock(),action_player=NS(action=None,stop=Mock()),
+             patrol=Mock(),music=Mock(),action_player=ActionPlayer(),
              ambient=NS(current=None,next_at=0),walking=True,travel_target=1,
              travel_position=1,roll_path=1,gait_until=1)
         pet=NS(state=s,drag_origin=None,presence=NS(active=False),controller=NS(quick_pending=None),

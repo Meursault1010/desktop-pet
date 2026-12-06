@@ -2,6 +2,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -22,6 +24,12 @@ class SelectionHelper {
     [DllImport("user32.dll")] static extern IntPtr GetClipboardOwner();
     [DllImport("user32.dll")] static extern uint GetDoubleClickTime();
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point point,uint flags);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr monitor,ref MonitorInfo info);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window,IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr destination,int x,int y,int width,int height,IntPtr source,int left,int top,uint operation);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll",SetLastError=true)] static extern bool SetWindowPos(IntPtr window,IntPtr insertAfter,int x,int y,int width,int height,uint flags);
     [DllImport("user32.dll",SetLastError=true)] static extern IntPtr SetWindowsHookEx(int id,MouseHook callback,IntPtr module,uint thread);
@@ -30,6 +38,8 @@ class SelectionHelper {
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
     delegate IntPtr MouseHook(int code,UIntPtr message,IntPtr data);
     [StructLayout(LayoutKind.Sequential)] struct MouseEvent {public Point point;public uint mouseData,flags,time;public UIntPtr extra;}
+    [StructLayout(LayoutKind.Sequential)] struct MonitorRect {public int left,top,right,bottom;}
+    [StructLayout(LayoutKind.Sequential)] struct MonitorInfo {public int size;public MonitorRect monitor,work;public uint flags;}
     [StructLayout(LayoutKind.Sequential)] struct Input { public uint type; public InputData data; }
     [StructLayout(LayoutKind.Explicit)] struct InputData { [FieldOffset(0)] public MouseInput mouse; [FieldOffset(0)] public KeyInput key; }
     [StructLayout(LayoutKind.Sequential)] struct MouseInput { public int x,y;public uint mouseData,flags,time;public UIntPtr extra; }
@@ -135,6 +145,43 @@ class SelectionHelper {
         const uint NoSize=0x1,NoMove=0x2,NoActivate=0x10,NoOwnerZOrder=0x200,NoSendChanging=0x400;
         Emit(new {raised=SetWindowPos(hwnd,new IntPtr(-1),0,0,0,0,NoSize|NoMove|NoActivate|NoOwnerZOrder|NoSendChanging)});
     }
+    static void CaptureMonitor(Point at){
+        // Per-monitor V2 yields physical coordinates, even left of the primary display.
+        if(!SetProcessDpiAwarenessContext(new IntPtr(-4)))throw new InvalidOperationException();
+        var monitor=MonitorFromPoint(at,0);
+        var info=new MonitorInfo{size=Marshal.SizeOf(typeof(MonitorInfo))};
+        if(monitor==IntPtr.Zero||!GetMonitorInfo(monitor,ref info))throw new InvalidOperationException();
+        var bounds=info.monitor;
+        int width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
+        if(width<1||height<1||(long)width*height>40000000)throw new InvalidOperationException();
+        using(var bitmap=new Bitmap(width,height,PixelFormat.Format24bppRgb)){
+            using(var graphics=Graphics.FromImage(bitmap)){
+                var desktop=GetDC(IntPtr.Zero);
+                if(desktop==IntPtr.Zero)throw new InvalidOperationException();
+                try{
+                    var destination=graphics.GetHdc();
+                    try{
+                        const uint SourceCopy=0x00CC0020,CaptureLayeredWindows=0x40000000;
+                        if(!BitBlt(destination,0,0,width,height,desktop,bounds.left,bounds.top,SourceCopy|CaptureLayeredWindows))
+                            throw new InvalidOperationException();
+                    }finally{graphics.ReleaseHdc(destination);}
+                }finally{ReleaseDC(IntPtr.Zero,desktop);}
+            }
+            if(IsBlankCapture(bitmap))throw new InvalidOperationException();
+            using(var output=Console.OpenStandardOutput())bitmap.Save(output,ImageFormat.Png);
+        }
+    }
+    static bool IsBlankCapture(Bitmap bitmap){
+        var pixels=bitmap.LockBits(new Rectangle(0,0,bitmap.Width,bitmap.Height),ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+        try{
+            var row=new byte[bitmap.Width*3];
+            for(int y=0;y<bitmap.Height;y++){
+                Marshal.Copy(IntPtr.Add(pixels.Scan0,y*pixels.Stride),row,0,row.Length);
+                foreach(byte channel in row)if(channel!=0)return false;
+            }
+            return true;
+        }finally{bitmap.UnlockBits(pixels);}
+    }
     static void Watch(int[] exclude){
         const uint Move=0x0200,LeftDown=0x0201,LeftUp=0x0202,RightDown=0x0204,MiddleDown=0x0207;
         var doubleClickSize=SystemInformation.DoubleClickSize;
@@ -183,6 +230,17 @@ class SelectionHelper {
         }
     }
     [STAThread] static void Main(string[] args){
+        if(args.Length>0&&args[0]=="watch-system"){
+            Console.OutputEncoding=new UTF8Encoding(false);
+            try{SystemStatusWatcher.Run(Int32.Parse(args[1]));}
+            catch{Environment.ExitCode=1;}
+            return;
+        }
+        if(args.Length>0&&args[0]=="capture-monitor"){
+            try{CaptureMonitor(new Point{X=Int32.Parse(args[1]),Y=Int32.Parse(args[2])});}
+            catch{Environment.ExitCode=1;}
+            return;
+        }
         Console.OutputEncoding=new UTF8Encoding(false);SetProcessDPIAware();
         try{
             if(args[0]=="watch"){Watch(Array.ConvertAll(args[1].Split(','),Int32.Parse));return;}

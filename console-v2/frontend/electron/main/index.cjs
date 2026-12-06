@@ -8,8 +8,9 @@ const updateReadyFile=process.env.YUKI_UPDATE_READY_FILE;
 delete process.env.YUKI_UPDATE_READY_FILE;
 app.setName('yuki');
 if(process.env.YUKI_USER_DATA)app.setPath('userData',path.resolve(process.env.YUKI_USER_DATA));
+const ownsLock=app.requestSingleInstanceLock();
 const {createMainLogger}=require('./logging.cjs');
-const logger=createMainLogger({file:path.join(app.getPath('logs'),'yuki.log'),mirror:smoke});
+const logger=createMainLogger({file:ownsLock?path.join(app.getPath('logs'),'yuki.log'):null,mirror:smoke});
 global.console=logger.console;
 const log=logger.log;
 const {Updater}=require('./updater.cjs');
@@ -27,7 +28,7 @@ const {ModelConfig}=require('./model-config.cjs');
 const {Conversations}=require('./conversations.cjs');
 const {coalesceUpdates}=require('./stream-coalesce.cjs');
 const {discoverLocalServices}=require('./local-services.cjs');
-const {LocalModel,ENDPOINT:LOCAL_ENDPOINT,MODEL:LOCAL_MODEL}=require('./local-model.cjs');
+const {LocalModel,ENDPOINT:LOCAL_ENDPOINT,MODEL:LOCAL_MODEL,START_TIMEOUT:LOCAL_START_TIMEOUT}=require('./local-model.cjs');
 let localModel;
 let builtinParts,builtinTask,builtinError='';
 const modelImportAbort=new AbortController();
@@ -75,7 +76,6 @@ const {QuickChat}=require('./quick-chat.cjs');
 const quickChat=new QuickChat(assistant, payload=>sidecar.request('speech_update',payload));
 
 protocol.registerSchemesAsPrivileged([{scheme:'yuki',privileges:{standard:true,secure:true,supportFetchAPI:true}}]);
-const ownsLock=app.requestSingleInstanceLock();
 let window=null,tray=null,sidecar=null,quitting=false,exitWork=null,started=false,startFallback=null,notificationWindow=null,notificationReady=null,notificationTimer=null,timers=null;
 let runtimeRoot,uiRoot;
 let desktopServices,modelConfig,workbenchConfig,quickTools,conversations;
@@ -117,6 +117,13 @@ function translationMode(enabled){const result=translation.setEnabled(enabled);i
 function startTranslationCapture(){return translationWindows.capture().catch(error=>{translation.update({error:String(error.message||error)});});}
 function showConsole(){if(window&&!window.isDestroyed()){if(window.isMinimized())window.restore();window.show();window.focus();setAvatarIconState('active');}}
 function workbenchVisible(){return !!(window&&!window.isDestroyed()&&window.isVisible()&&!window.isMinimized());}
+let overviewOpen=false;
+async function syncOverviewPreview(){
+  if(quitting)return;
+  const visible=overviewOpen&&workbenchVisible();
+  desktopServices?.setSystemVisible(visible);
+  if(sidecar?.ready)await sidecar.request('set_overview_preview',{enabled:visible});
+}
 function send(channel,value){if(window&&!window.isDestroyed())window.webContents.send(channel,value);}
 function guard(event){if(!trusted(event,window))throw new Error('拒绝未知页面的桌面请求');}
 async function showDesktopNotification(text){
@@ -174,6 +181,7 @@ async function stopAndQuit(){
     for(const result of results)if(result.status==='rejected')log(result.reason);
     tray?.destroy();tray=null;
     await conversations?.flush();
+    await logger.flush();
     app.quit();
   })();
   return exitWork;
@@ -249,6 +257,19 @@ function configureIpc(){
     }finally{builtinChanging=false;}
   });
   ipcMain.handle('yuki:model-config',async event=>{guard(event);await modelConfig.ready;return builtinSnapshot();});
+  ipcMain.handle('yuki:builtin-idle-unload-set',async(event,enabled)=>{
+    guard(event);
+    if(builtinChanging||builtinTask)throw Error('内置模型正在准备，请稍候');
+    builtinChanging=true;
+    try{
+      await modelConfig.setBuiltinIdleUnload(enabled);
+      localModel.setIdleUnload(modelConfig.builtinIdleUnload);
+      if(!modelConfig.builtinIdleUnload&&modelConfig.builtinEnabled&&modelConfig.value.endpoint===LOCAL_ENDPOINT){
+        void localModel.ensure().catch(error=>log('本地 Qwen：'+error.message));
+      }
+      return builtinSnapshot();
+    }finally{builtinChanging=false;}
+  });
   ipcMain.handle('yuki:model-config-set',async(event,input)=>{guard(event);if(assistant.active||quickChat.busy)throw new Error('请等待当前对话结束后再更改模型');translation?.cancel();const result=await modelConfig.set(input);assistant.configure(modelConfig);return result;});
   ipcMain.handle('yuki:model-test',async(event,input)=>{guard(event);return modelConfig.test(input);});
   ipcMain.handle('yuki:translation-config',async event=>{guard(event);await modelConfig.ready;return modelConfig.snapshot().translation;});
@@ -308,6 +329,11 @@ function configureIpc(){
   ipcMain.handle('yuki:ai-cancel',async event=>{guard(event);if(!quickChat.busy)assistant.cancel();});
   ipcMain.handle('yuki:request',async(event,name,payload)=>{guard(event);validate(name,payload);
     if(name==='shutdown')throw new Error('请使用保存并退出');
+    if(name==='set_overview_preview'){
+      overviewOpen=payload.enabled;
+      await syncOverviewPreview();
+      return {type:'response'};
+    }
     if(sidecar.starting)await sidecar.starting;
     return sidecar.request(name,payload);
   });
@@ -373,7 +399,7 @@ function backendOptions(){
   if(!fs.existsSync(command))throw new Error('未找到 Python 环境。请先运行 install-electron.bat，或设置 PET_PYTHON。');
   const args=useFrozen?[]:['-u','-B',path.join(runtimeRoot,'pet_backend.py')];
   if(process.env.PET_SETTINGS_FILE)args.push('--settings-file',path.resolve(process.env.PET_SETTINGS_FILE));
-  return {command,args,cwd:runtimeRoot,env:{PET_CONTROL_PID:String(process.pid),PET_HOST:'electron',
+  return {command,args,cwd:runtimeRoot,env:{PET_CONTROL_PID:String(process.pid),PET_HOST:'electron',PET_OVERVIEW_PREVIEW:'opt-in',
     ...(smoke?{QT_QPA_PLATFORM:'offscreen'}:{})}};
 }
 async function registerResources(){
@@ -406,11 +432,14 @@ async function createConsole(){
   let visible=workbenchVisible();
   for(const event of ['show','hide','minimize','restore'])window.on(event,()=>{
     const next=workbenchVisible();
-    if(next!==visible){visible=next;send('yuki:workbench-visibility',next);}
+    if(next!==visible){visible=next;send('yuki:workbench-visibility',next);void syncOverviewPreview().catch(log);}
   });
   window.on('close',event=>{const behavior=closeBehavior({quitting,trayReady:!!tray});
     if(behavior!=='close'){event.preventDefault();if(behavior==='hide')window.hide();else window.minimize();}});
-  window.webContents.on('render-process-gone',(_event,details)=>{log(`界面进程退出：${details.reason}`);if(!quitting)showConsole();});
+  window.webContents.on('render-process-gone',(_event,details)=>{
+    overviewOpen=false;void syncOverviewPreview().catch(log);
+    log(`界面进程退出：${details.reason}`);if(!quitting)showConsole();
+  });
   await window.loadURL('yuki://app/index.html');
 }
 if(!ownsLock){app.quit();}
@@ -439,8 +468,11 @@ else {
     // Only when the built-in is switched on: otherwise a fresh install lands on a disabled endpoint
     // while a perfectly good LM Studio is listening on the default port.
     if(modelConfig.builtinEnabled&&localModel.available&&defaultLocalConnection())await modelConfig.set({endpoint:LOCAL_ENDPOINT,model:LOCAL_MODEL});
-    modelConfig.ensureReady=endpoint=>endpoint===LOCAL_ENDPOINT?(modelConfig.builtinEnabled?localModel.ensure():Promise.reject(Error('内置模型已关闭。请在设置 → 通用中开启，或选用其他模型。'))):Promise.resolve();
-    if(modelConfig.builtinEnabled&&modelConfig.value.endpoint===LOCAL_ENDPOINT)void localModel.ensure().catch(error=>log('本地 Qwen：'+error.message));
+    localModel.setIdleUnload(modelConfig.builtinIdleUnload);
+    modelConfig.acquireModel=endpoint=>endpoint===LOCAL_ENDPOINT?localModel.acquire():undefined;
+    modelConfig.ensureReady=(endpoint,signal)=>endpoint===LOCAL_ENDPOINT?(modelConfig.builtinEnabled?localModel.waitUntilReady(signal):Promise.reject(Error('内置模型已关闭。请在设置 → 通用中开启，或选用其他模型。'))):Promise.resolve();
+    modelConfig.startupAllowance=endpoint=>endpoint===LOCAL_ENDPOINT&&modelConfig.builtinEnabled&&modelConfig.builtinIdleUnload&&(!localModel.child||localModel.starting||localModel.stoppingChild)?LOCAL_START_TIMEOUT:0;
+    if(modelConfig.builtinEnabled&&!modelConfig.builtinIdleUnload&&modelConfig.value.endpoint===LOCAL_ENDPOINT)void localModel.ensure().catch(error=>log('本地 Qwen：'+error.message));
     const {WorkbenchConfig}=require('./workbench-config.cjs');workbenchConfig=new WorkbenchConfig(path.join(app.getPath('userData'),'workbench.json'));
     conversations=await Conversations.loadAsync(path.join(app.getPath('userData'),'conversations.json'),{log});
     if(!conversations.sessions.length)await conversations.create();
@@ -482,7 +514,7 @@ else {
       if(message.name==='quick_chat')void quickChat.run(message.id,message.text).catch(log);
       if(message.name==='entered')markStarted();if(message.name==='open_console')showConsole();if(message.name==='exit_app')void stopAndQuit();
       if(message.name==='translation_toggle'){try{translationMode(!translation.enabled);void syncWorkbench();}catch(e){log(e);}}
-      if(message.type==='ready'){void syncWorkbench();void quickTools.publish().catch(log);}});
+      if(message.type==='ready'){void syncWorkbench();void syncOverviewPreview().catch(log);void quickTools.publish().catch(log);}});
     sidecar.on('disconnected',reason=>{quickChat.cancel();send('yuki:disconnected',reason);if(!quitting)showConsole();});
     sidecar.on('log',log);
     configureIpc();
@@ -499,9 +531,9 @@ else {
     installShortcuts(workbenchConfig.value.shortcuts,{allowConflicts:true});
     await syncWorkbench();
     void updater.start(updateReadyFile).catch(error=>log('初始化 Yuki 更新：'+error.message));
-    if(smoke)await require(process.env.YUKI_WORKBENCH_SMOKE==='1'?'./workbench-smoke.cjs':process.env.YUKI_AI_SMOKE==='1'?'./ai-smoke.cjs':process.env.YUKI_TIMERS_SMOKE==='1'?'./timers-smoke.cjs':'./smoke.cjs').run({app,window,sidecar,tray,stopAndQuit,log,translation,translationWindows,quickTools,timers,desktopReminders,notifyWindow:()=>notificationWindow});
+    if(smoke)await require(process.env.YUKI_WORKBENCH_SMOKE==='1'?'./workbench-smoke.cjs':process.env.YUKI_AI_SMOKE==='1'?'./ai-smoke.cjs':process.env.YUKI_TIMERS_SMOKE==='1'?'./timers-smoke.cjs':'./smoke.cjs').run({app,window,sidecar,tray,stopAndQuit,log,translation,translationWindows,quickTools,desktopServices,timers,desktopReminders,notifyWindow:()=>notificationWindow});
   }).catch(async error=>{log(error.stack||error.message);
-    if(smoke){console.error(error);process.exitCode=1;await sidecar?.stop();app.exit(1);}
+    if(smoke){console.error(error);process.exitCode=1;await sidecar?.stop();await logger.flush();app.exit(1);}
     else {dialog.showErrorBox('yuki 启动失败',error.message);await stopAndQuit();}
   });
 }

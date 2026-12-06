@@ -37,13 +37,21 @@ class Translation {
   this.state={enabled:false,phase:'idle',source:'',text:'',error:'',target:'',method:'',awaitingContinuation:false};
   this.watcher=watcher||new SelectionWatcher({exclude,suppressClipboard});
   this.watcher.on('text',event=>{if(this.enabled)void this.acceptSelection(event);});
-  this.watcher.on('unavailable',()=>{this.enabled=false;this.cancel();this.update({enabled:false,awaitingContinuation:false,error:'系统取词已停止，请重新开启；也可使用 OCR 框选。'});});
+  this.watcher.on('unavailable',()=>{this.enabled=false;this.cancel();this.releaseContinuationModel();this.update({enabled:false,awaitingContinuation:false,error:'系统取词已停止，请重新开启；也可使用 OCR 框选。'});});
  }
  snapshot(){return {...this.state,enabled:this.enabled};}
  update(value){Object.assign(this.state,value);this.changed(this.snapshot());}
+ activeConfig(){
+  const selected=this.config.translation;
+  if(selected?.mode!=='custom')return this.config;
+  return {value:selected,key:selected.key,ensureReady:this.config.ensureReady,acquireModel:this.config.acquireModel,connectionConfigured:true};
+ }
+ releaseContinuationModel(){this.continuationRelease?.();this.continuationRelease=null;}
  setContinuation(enabled){
   if(!enabled&&!this.state.awaitingContinuation)return;
   if(enabled&&(!this.enabled||!this.state.source||!['done','error','loading'].includes(this.state.phase)))return;
+  if(enabled&&!this.state.awaitingContinuation)this.continuationRelease=this.config.acquireModel?.(this.activeConfig().value.endpoint);
+  if(!enabled)this.releaseContinuationModel();
   if(enabled&&this.state.phase!=='done'){
    this.cancel();this.update({awaitingContinuation:true,phase:'idle',error:''});return;
   }
@@ -54,14 +62,14 @@ class Translation {
   const next=event.text.trim();if(!next)return;
   const source=joinSelection(this.state.source,next);
   if(source.length>4000){this.update({error:'两段合计超过 4000 字符，请缩小下一段选区后重试。'});return;}
-  this.update({awaitingContinuation:false});
+  this.setContinuation(false);
   return this.translate(source,event,method);
  }
  setEnabled(value){
   if(typeof value!=='boolean')throw Error('翻译开关值无效');
   if(value===this.enabled)return this.snapshot();
   if(value){this.watcher.start();this.enabled=true;this.update({enabled:true,error:''});}
-  else{this.enabled=false;this.watcher.stop();this.cancel();this.update({enabled:false,phase:'idle',source:'',text:'',error:'',awaitingContinuation:false});}
+  else{this.enabled=false;this.watcher.stop();this.cancel();this.releaseContinuationModel();this.update({enabled:false,phase:'idle',source:'',text:'',error:'',awaitingContinuation:false});}
   return this.snapshot();
  }
  cancel(){this.generation++;this.request?.abort();this.engine?.cancel();}
@@ -76,15 +84,17 @@ class Translation {
   const request=new AbortController();this.request=request;
   const signal=request.signal;
   let expired=false;
-  const timer=setTimeout(()=>{expired=true;request.abort();},this.requestTimeout);
+  const timeout=ms=>setTimeout(()=>{expired=true;request.abort();},ms);
+  let timer=timeout(this.requestTimeout);
   const interrupted=new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(Error('翻译超时，请重试或检查模型服务。')),{once:true}));
   const engine=this.createEngine();this.engine=engine;engine.strictCompletion=true;
   try{
-   const selected=this.config.translation;
-   const active=selected?.mode==='custom'?
-    {value:selected,key:selected.key,ensureReady:this.config.ensureReady,connectionConfigured:true}:this.config;
+   const active=this.activeConfig();
+   const allowance=this.config.startupAllowance?.(active.value.endpoint)||0;
+   if(allowance){clearTimeout(timer);timer=timeout(allowance+this.requestTimeout);}
    engine.configure(active);const work=(async()=>{
     const available=await engine.models(signal);if(signal.aborted)return;
+    if(allowance){clearTimeout(timer);timer=timeout(this.requestTimeout);}
     const model=available.models.includes(active.value.model)?active.value.model:available.models.find(id=>/qwen/i.test(id))||available.models[0];
     if(!model)throw Error('请先在本地服务加载聊天模型。');
     const target=this.state.target;
@@ -108,6 +118,6 @@ class Translation {
   return this.translate(source,this.point||{x:0,y:0},this.state.method||'selection',{keepWindow:true});
  }
  retry(){this.lastText='';return this.translate(this.state.source,this.point,this.state.method);}
- stop(){this.enabled=false;this.cancel();this.watcher.stop();}
+ stop(){this.enabled=false;this.cancel();this.releaseContinuationModel();this.watcher.stop();}
 }
 module.exports={Translation,targetLanguage,popupBounds,SYSTEM};

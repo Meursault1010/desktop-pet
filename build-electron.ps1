@@ -14,7 +14,7 @@ if(-not(Test-Path -LiteralPath $buildPython)){
     if($LASTEXITCODE){throw 'Unable to create isolated build environment'}
 }
 if(-not $SkipInstall){
-    & $buildPython -m pip install -r (Join-Path $petRoot 'requirements.txt') 'pyinstaller==6.19.0'
+    & $buildPython -m pip install -r (Join-Path $petRoot 'requirements.txt') 'pyinstaller==6.19.0' 'Pillow==12.3.0'
     if($LASTEXITCODE){throw 'Build dependency installation failed'}
 }
 Push-Location $petRoot
@@ -35,6 +35,8 @@ try {
     foreach($dll in @('VCRUNTIME140.dll','VCRUNTIME140_1.dll')){
         Copy-Item -LiteralPath (Join-Path $qtPackage $dll) -Destination (Join-Path $frozenInternal $dll) -Force
     }
+    & $buildPython (Join-Path $PSScriptRoot 'tools/optimize-packaged-atlases.py') (Split-Path $frozenInternal)
+    if($LASTEXITCODE){throw 'Frozen action atlas optimization failed'}
 } finally {$env:Path=$savedBuildPath;Pop-Location}
 Push-Location (Join-Path $petRoot 'frontend')
 try {

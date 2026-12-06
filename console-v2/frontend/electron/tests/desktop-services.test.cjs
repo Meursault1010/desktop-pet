@@ -14,11 +14,15 @@ function fixture(t){
   const events=[],logs=[];let copied='original';
   const app={getPath:name=>name==='downloads'?downloads:root};
   const powerMonitor=new EventEmitter();
-  // start() is exercised in these tests, so the PowerShell worker stays a stub.
-  const worker={stdout:{setEncoding(){},on(){},resume(){}},stderr:{resume(){}},on(){},kill(){}};
-  const service=new DesktopServices({app,powerMonitor,clipboard:{readText:async()=>copied,writeText:async value=>{copied=value;}},react:e=>events.push(e),log:m=>logs.push(m),spawnImpl:()=>worker});
+  const workers=[];
+  const spawnImpl=(command,args)=>{
+    const stdout=Object.assign(new EventEmitter(),{setEncoding(){}});
+    const worker=Object.assign(new EventEmitter(),{stdout,stderr:{resume(){}},kill(){this.killed=true;},command,args});
+    workers.push(worker);return worker;
+  };
+  const service=new DesktopServices({app,powerMonitor,clipboard:{readText:async()=>copied,writeText:async value=>{copied=value;}},react:e=>events.push(e),log:m=>logs.push(m),spawnImpl,systemHelper:()=> 'native-helper.exe'});
   t.after(()=>{service.stop();fs.rmSync(root,{recursive:true,force:true});});
-  return {root,downloads,events,logs,service,powerMonitor,read:()=>copied,write:value=>{copied=value;}};
+  return {root,downloads,events,logs,service,powerMonitor,workers,read:()=>copied,write:value=>{copied=value;}};
 }
 
 test('clipboard keeps ten recent unique texts, pause and clear do not leak old content',()=>{
@@ -136,12 +140,47 @@ test('an idle desktop stays quiet: unchanged inputs produce no renderer signal',
 });
 test('folder changes go through one debounced scan and polling is only a slow fallback',async t=>{
   const {service,downloads}=fixture(t);
-  assert.deepEqual(service.pollerSpecs().map(spec=>spec[1]),[3000,2000,20000,20000],'folders are watched, so the scans drop to 20 seconds');
+  assert.deepEqual(service.pollerSpecs().map(spec=>spec[1]),[2000,20000,20000],'folders are watched, so the scans drop to 20 seconds');
   fs.writeFileSync(path.join(downloads,'fresh.zip'),'data');
   service.queueScan();service.queueScan();
   await new Promise(resolve=>setTimeout(resolve,400));
   assert.ok(service.pending.has('fresh.zip'),'a single scan runs per burst');
   assert.equal(service.scanQueued,null,'the debounce timer is released');
+});
+test('overview visibility pauses system sampling while clipboard and charging remain active',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','setInterval']});
+  const {service,powerMonitor,events,write}=fixture(t);
+  const sample=t.mock.method(service,'sampleSystem',()=>{service.cpuPrevious={idle:1,total:1};});
+  service.start();await service.readClipboardBaseline();
+  t.mock.timers.tick(3000);await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(sample.mock.callCount(),0);
+  service.setSystemVisible(true);assert.equal(sample.mock.callCount(),1);
+  t.mock.timers.tick(500);assert.equal(sample.mock.callCount(),2);
+  service.setSystemVisible(false);assert.equal(service.cpuPrevious,null);
+  write('copied while hidden');
+  t.mock.timers.tick(4000);await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(service.history.entries[0].text,'copied while hidden');
+  powerMonitor.emit('on-ac');assert.equal(events.at(-1).kind,'charging');
+  assert.equal(sample.mock.callCount(),2);
+  service.setSystemVisible(true);assert.equal(sample.mock.callCount(),3);
+  powerMonitor.emit('suspend');t.mock.timers.tick(4000);assert.equal(sample.mock.callCount(),3);
+  powerMonitor.emit('resume');assert.equal(sample.mock.callCount(),4);
+  service.stop();t.mock.timers.tick(10000);assert.equal(sample.mock.callCount(),4);
+});
+test('native removable drive alerts work in the background and fall back on worker failure',{skip:process.platform!=='win32'},t=>{
+  const {service,workers,events}=fixture(t);
+  service.start();
+  const [worker]=workers;
+  assert.equal(worker.command,'native-helper.exe');assert.deepEqual(worker.args,['watch-system',String(process.pid)]);
+  const message=drives=>JSON.stringify({battery:{available:true,percent:81,status:2},drives})+'\r\n';
+  worker.stdout.emit('data',message(['D:']));assert.equal(events.length,0);
+  worker.stdout.emit('data',message(['D:','G:']));worker.stdout.emit('data',message(['D:','G:']));
+  assert.equal(events.length,1);assert.match(events[0].text,/G:/);
+  assert.equal(service.snapshot().battery.percent,81);
+  worker.emit('exit',1);assert.equal(workers[1].command,'powershell.exe');
+  workers[1].stdout.emit('data',message(['D:','G:']));assert.equal(events.length,1);
+  service.stop();assert.ok(workers[1].killed);
+  workers[1].emit('exit',0);assert.equal(workers.length,2);
 });
 test('collector failures are counted and logged once instead of vanishing',t=>{
   const {service,downloads,logs}=fixture(t);
@@ -163,6 +202,45 @@ test('model config encrypts credentials, never exposes them, and clears on desti
   await config.set({endpoint:'https://other.example/v1',model:'test'});assert.equal(config.key,'');
   for(const value of ['http://example.com/v1','file:///bad','https://user:password@example.com','https://example.com/?token=secret'])assert.throws(()=>endpoint(value));
   assert.equal(endpoint('http://127.0.0.1:1234/v1/'),'http://127.0.0.1:1234/v1');
+});
+test('builtin idle unload is opt-in and persists independently of builtin enablement',async t=>{
+  const {root}=fixture(t);
+  const file=path.join(root,'model-idle.json');
+  const storage={isAsyncEncryptionAvailable:async()=>false};
+  fs.writeFileSync(file,JSON.stringify({builtinEnabled:true}));
+  const config=new ModelConfig(file,storage);
+  await config.ready;
+  assert.equal(config.snapshot().builtinIdleUnload,false);
+  await assert.rejects(config.setBuiltinIdleUnload('true'),/开关无效/);
+  assert.equal((await config.setBuiltinIdleUnload(true)).builtinIdleUnload,true);
+  await config.setBuiltinEnabled(false);
+  const reloaded=new ModelConfig(file,storage);
+  await reloaded.ready;
+  assert.equal(reloaded.snapshot().builtinIdleUnload,true);
+  assert.equal(reloaded.snapshot().builtinEnabled,false);
+  await reloaded.setBuiltinIdleUnload(false);
+  const disabled=new ModelConfig(file,storage);
+  await disabled.ready;
+  assert.equal(disabled.snapshot().builtinIdleUnload,false);
+});
+test('connection testing acquires the model before wake and releases it on failure',async t=>{
+  const {root}=fixture(t);
+  const config=new ModelConfig(path.join(root,'model-idle-test.json'),{isAsyncEncryptionAvailable:async()=>false});
+  const target='http://127.0.0.1:1236/v1',events=[];
+  config.acquireModel=endpoint=>{
+    assert.equal(endpoint,target);
+    events.push('acquire');
+    return ()=>events.push('release');
+  };
+  config.ensureReady=async endpoint=>{
+    assert.equal(endpoint,target);
+    events.push('ready');
+  };
+  await assert.rejects(config.test({endpoint:target},async()=>{
+    events.push('fetch');
+    throw Error('offline');
+  }),/无法连接服务/);
+  assert.deepEqual(events,['acquire','ready','fetch','release']);
 });
 test('cloud attachment approval persists for a service and resets when its destination changes',async t=>{
   const {root}=fixture(t);const file=path.join(root,'attachments.json');

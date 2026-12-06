@@ -98,6 +98,20 @@ test('a stalled model lookup times out and retry can finish',async()=>{
  assert.equal(bot.state.phase,'error');assert.match(bot.state.error,/超时/);
  await bot.retry();assert.equal(bot.state.text,'你好');
 });
+test('an idle builtin can warm up before translation and stays leased during cross-page selection',async()=>{
+ const bot=setup({cancel(){},configure(){},async models(){await new Promise(resolve=>setTimeout(resolve,30));return {models:['qwen-test']};},async chat(){return {text:'译文'};}});
+ let leases=0;
+ bot.config={...config,startupAllowance:()=>1000,acquireModel:()=>{leases++;return ()=>{leases--;};}};
+ bot.requestTimeout=15;bot.setEnabled(true);
+ await bot.acceptSelection({text:'The sentence continues',x:0,y:0});
+ assert.equal(bot.state.phase,'done');
+ bot.setContinuation(true);
+ assert.equal(leases,1);
+ await bot.acceptSelection({text:'on the next page.',x:0,y:0});
+ assert.equal(bot.state.phase,'done');assert.equal(leases,0);
+ bot.setContinuation(true);bot.setEnabled(false);
+ assert.equal(leases,0);
+});
 test('explicit continuation joins the next selection, and cancel discards the join',async()=>{
  const sources=[];
  const bot=setup({cancel(){},configure(){},async models(){return {models:['qwen-test']};},async chat({messages}){

@@ -70,6 +70,12 @@ def catalog():
     path=Path(__file__).resolve().parent/'assets/actions/catalog.json'
     return {a['id']:a for a in json.loads(path.read_text(encoding='utf-8'))} if path.exists() else {}
 
+
+def action_atlas_path(action_id):
+    relative = catalog().get(action_id, {}).get('atlas', f'actions/{action_id}/atlas.png')
+    return Path(__file__).resolve().parent / 'assets' / relative
+
+
 class ActionPlayer:
     def __init__(self):
         self.action=None
