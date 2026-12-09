@@ -10,11 +10,11 @@ test('new profiles have the shared persona while existing saved choices win',()=
   const file=path.join(dir,'workbench.json');
   const config=new WorkbenchConfig(file);
   assert.match(config.snapshot().persona,/电子世界/);
-  assert.match(config.snapshot().memory,/共享角色约定/);
-  config.write(config.validate({persona:'我的人设',memory:''}));
+  assert.equal(config.snapshot().memory,'');
+  config.write(config.validate({persona:'我的人设',memory:'我的本机记忆'}));
   const restored=new WorkbenchConfig(file).snapshot();
   assert.equal(restored.persona,'我的人设');
-  assert.equal(restored.memory,'');
+  assert.equal(restored.memory,'我的本机记忆');
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 const {validate}=require('../shared/protocol.cjs');

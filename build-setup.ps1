@@ -12,6 +12,7 @@ $candidatePath = (Resolve-Path -LiteralPath $Candidate).Path
 $package = Get-Content -LiteralPath (Join-Path $candidatePath 'resources/app/package.json') -Raw | ConvertFrom-Json
 $exe = Get-Item -LiteralPath (Join-Path $candidatePath 'yuki.exe')
 if ($package.version -cne $version) { throw 'The app package must match VERSION.' }
+& (Join-Path $PSScriptRoot 'installer/check-release-payload.ps1') -Candidate $candidatePath
 
 if (!$Iscc) {
     $installedCompiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue
@@ -34,6 +35,7 @@ $python = Join-Path $workspace 'venv/Scripts/python.exe'
 & $python (Join-Path $PSScriptRoot 'installer/make-art.py') $art
 if ($LASTEXITCODE) { throw 'Could not generate Yuki Setup artwork.' }
 Set-Content -LiteralPath (Join-Path $art 'setup-install.ini') -Encoding ascii -Value "[Yuki]`nInstallMode=setup"
+Set-Content -LiteralPath (Join-Path $art 'enable-local-model') -Encoding ascii -Value 'Enable the verified model on first launch.'
 
 $language = Join-Path $compilerFolder 'Languages/ChineseSimplified.isl'
 if (!(Test-Path -LiteralPath $language)) {
@@ -61,9 +63,12 @@ if ($release.version -cne "v$version" -or $release.modelFile -cne 'Qwen3.8-4B-Q4
     throw 'Setup requires a valid model manifest for this release.'
 }
 
+$modelUrl = 'https://huggingface.co/empero-ai/Qwen3.8-4B-Distill-GGUF/resolve/391fc7d/Qwen3.8-4B-Q4_K_M.gguf'
+$modelSize = 2783446304L
 $size = (Get-ChildItem -LiteralPath $exe.DirectoryName -File -Recurse | Where-Object Extension -NE '.gguf' | Measure-Object Length -Sum).Sum
 & $Iscc '/Qp' "/DAppVersion=$version" "/DAppSize=$size" "/DCandidateDir=$candidatePath" "/DBuildOutput=$outputFolder" `
-    "/DArtwork=$art" "/DChineseMessages=$language" "/DManifestPath=$manifest" (Join-Path $PSScriptRoot 'installer/yuki.iss')
+    "/DArtwork=$art" "/DChineseMessages=$language" "/DManifestPath=$manifest" `
+    "/DModelHash=$($release.modelSha256)" "/DModelUrl=$modelUrl" "/DModelSize=$modelSize" (Join-Path $PSScriptRoot 'installer/yuki.iss')
 if ($LASTEXITCODE) { throw 'Yuki Setup compilation failed.' }
 $setup = Get-Item -LiteralPath (Join-Path $outputFolder "yuki-setup-x64-v$version.exe")
 if ($setup.Length -ge 2147483648L) { throw 'Setup exceeds the GitHub Releases per-file limit.' }

@@ -482,6 +482,11 @@ else {
     // Adopt the bundled model for the old default local connection; retain explicitly selected services.
     // Only when the built-in is switched on: otherwise a fresh install lands on a disabled endpoint
     // while a perfectly good LM Studio is listening on the default port.
+    const setupModelFlag=path.join(path.dirname(process.execPath),'enable-local-model');
+    if(setupInstall&&localModel.available&&fs.existsSync(setupModelFlag)){
+      await modelConfig.setBuiltinEnabled(true);
+      await fs.promises.unlink(setupModelFlag).catch(log);
+    }
     if(modelConfig.builtinEnabled&&localModel.available&&defaultLocalConnection())await modelConfig.set({endpoint:LOCAL_ENDPOINT,model:LOCAL_MODEL});
     localModel.setIdleUnload(modelConfig.builtinIdleUnload);
     modelConfig.acquireModel=endpoint=>endpoint===LOCAL_ENDPOINT?localModel.acquire():undefined;
@@ -533,7 +538,7 @@ else {
     sidecar.on('disconnected',reason=>{quickChat.cancel();send('yuki:disconnected',reason);if(!quitting)showConsole();});
     sidecar.on('log',log);
     configureIpc();
-    autoImportBuiltin();
+    if(!setupInstall)autoImportBuiltin();
     createTray();
     await createConsole();
     if(process.platform==='win32'){

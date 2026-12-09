@@ -1,7 +1,13 @@
 #define FrozenIcon "resources\app\electron\icons\yuki-desktop-frozen-block-v10.ico"
+#ifndef SetupGuid
+  #define SetupGuid "0C2748F9-59A4-49FA-ADC3-B442D6AC6937"
+#endif
+#ifndef ShortcutName
+  #define ShortcutName "Yuki · 雪"
+#endif
 
 [Setup]
-AppId={{0C2748F9-59A4-49FA-ADC3-B442D6AC6937}
+AppId={{{#SetupGuid}}
 AppName=Yuki · 雪
 AppVersion={#AppVersion}
 AppPublisher=Yuki
@@ -11,6 +17,7 @@ DefaultDirName={localappdata}\Programs\Yuki Desktop
 DisableDirPage=no
 DisableProgramGroupPage=yes
 DisableWelcomePage=no
+DisableFinishedPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
@@ -33,6 +40,7 @@ SolidCompression=yes
 CloseApplications=yes
 RestartApplications=no
 UsePreviousTasks=yes
+UsePreviousAppDir=yes
 
 [Languages]
 Name: "zh"; MessagesFile: "{#ChineseMessages}"
@@ -40,32 +48,36 @@ Name: "zh"; MessagesFile: "{#ChineseMessages}"
 [Messages]
 zh.SetupWindowTitle=%1 安装向导
 zh.WelcomeLabel1=你好呀，我是雪
-zh.WelcomeLabel2=把 Yuki 安装到你的桌面。%n%n接下来可以选安装位置和桌面快捷方式。
-zh.FinishedHeading=雪已经准备好啦
-zh.FinishedLabelNoIcons=安装完成。下次可以从 Windows 开始菜单打开 Yuki。
+zh.WelcomeLabel2=把 Yuki 安装到你的桌面。%n%n接下来可以选安装位置、桌面快捷方式和本地聊天模型。
 
 [Tasks]
 Name: "desktopicon"; Description: "在桌面放一个 Yuki 快捷方式"
+Name: "localmodel"; Description: "安装本地聊天模型（额外下载约 2.8 GB，可跳过）"; Flags: unchecked
 
 [Files]
 Source: "{#CandidateDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "\install-yuki.ps1,\release-manifest.json,\resources\local-model\qwen\*.gguf,\unins*.exe,\unins*.dat"
 Source: "{#Artwork}\setup-install.ini"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ManifestPath}"; DestName: "release-manifest.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{tmp}\yuki-local-model.gguf"; DestName: "Qwen3.8-4B-Q4_K_M.gguf"; DestDir: "{userappdata}\yuki\models"; Flags: external uninsneveruninstall ignoreversion; ExternalSize: {#ModelSize}; Tasks: localmodel; Check: ModelWasDownloaded
+Source: "{#Artwork}\enable-local-model"; DestDir: "{app}"; Flags: ignoreversion; Tasks: localmodel
 
 [Icons]
-Name: "{userprograms}\Yuki · 雪"; Filename: "{app}\yuki.exe"; WorkingDir: "{app}"; IconFilename: "{app}\{#FrozenIcon}"
-Name: "{userdesktop}\Yuki · 雪"; Filename: "{app}\yuki.exe"; WorkingDir: "{app}"; IconFilename: "{app}\{#FrozenIcon}"; Tasks: desktopicon
+Name: "{userprograms}\{#ShortcutName}"; Filename: "{app}\yuki.exe"; WorkingDir: "{app}"; IconFilename: "{app}\{#FrozenIcon}"
+Name: "{userdesktop}\{#ShortcutName}"; Filename: "{app}\yuki.exe"; WorkingDir: "{app}"; IconFilename: "{app}\{#FrozenIcon}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\yuki.exe"; WorkingDir: "{app}"; Description: "打开 Yuki，和雪打个招呼"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\yuki.exe"; WorkingDir: "{app}"; Flags: nowait skipifsilent
 
 [Code]
 const
   ReparsePoint = $400;
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#SetupGuid}}_is1';
 
 var
   PurgeProfile: Boolean;
+  DownloadPage: TDownloadWizardPage;
+  DownloadedModel: Boolean;
 
 function GetFileAttributes(FileName: String): LongWord;
   external 'GetFileAttributesW@kernel32.dll stdcall';
@@ -76,6 +88,91 @@ var
 begin
   Attributes := GetFileAttributes(FileName);
   Result := (Attributes = $FFFFFFFF) or ((Attributes and ReparsePoint) <> 0);
+end;
+
+function RegisteredUninstaller(var Executable, Directory: String): Boolean;
+var
+  Command, Name: String;
+begin
+  Result := False;
+  if not RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', Directory) then exit;
+  if not RegQueryStringValue(HKCU, UninstallKey, 'UninstallString', Command) then exit;
+  if (Length(Command) < 3) or (Command[1] <> '"') or (Command[Length(Command)] <> '"') then exit;
+  Executable := Copy(Command, 2, Length(Command) - 2);
+  Directory := RemoveBackslashUnlessRoot(Directory);
+  Name := ExtractFileName(Executable);
+  Result := (CompareText(ExtractFileDir(Executable), Directory) = 0) and
+    (Length(Name) = 12) and (CompareText(Copy(Name, 1, 5), 'unins') = 0) and
+    (CompareText(ExtractFileExt(Name), '.exe') = 0) and
+    (Copy(Name, 6, 1) >= '0') and (Copy(Name, 6, 1) <= '9') and
+    (Copy(Name, 7, 1) >= '0') and (Copy(Name, 7, 1) <= '9') and
+    (Copy(Name, 8, 1) >= '0') and (Copy(Name, 8, 1) <= '9') and
+    FileExists(Executable) and FileExists(ChangeFileExt(Executable, '.dat')) and
+    not IsLinkOrUnreadable(Directory) and not IsLinkOrUnreadable(Executable) and
+    not IsLinkOrUnreadable(ChangeFileExt(Executable, '.dat'));
+end;
+
+function InitializeSetup: Boolean;
+var
+  Executable, Directory: String;
+  Code, Index: Integer;
+begin
+  Result := True;
+  for Index := 1 to ParamCount do
+    if CompareText(ParamStr(Index), '/UPDATE') = 0 then exit;
+  if RegisteredUninstaller(Executable, Directory) then begin
+    Result := False;
+    if WizardSilent then exit;
+    Log('Opening the registered Yuki uninstaller.');
+    if not Exec(Executable, '', ExpandConstant('{win}'), SW_SHOWNORMAL, ewNoWait, Code) then
+      MsgBox('无法打开 Yuki 卸载向导。请从 Windows「已安装的应用」重试。', mbError, MB_OK);
+  end;
+end;
+
+procedure InitializeWizard;
+begin
+  DownloadPage := CreateDownloadPage('准备本地聊天模型', '下载完成后会核对文件，再继续安装。', nil);
+  DownloadPage.ShowBaseNameInsteadOfUrl := True;
+end;
+
+function ModelWasDownloaded: Boolean;
+begin
+  Result := DownloadedModel;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExistingModel, Profile: String;
+  TemporaryFree, TemporarySize, ProfileFree, ProfileSize: Int64;
+begin
+  Result := '';
+  if not WizardIsTaskSelected('localmodel') then exit;
+  Profile := ExpandConstant('{userappdata}');
+  ExistingModel := AddBackslash(Profile) + 'yuki\models\Qwen3.8-4B-Q4_K_M.gguf';
+  if FileExists(ExistingModel) and not IsLinkOrUnreadable(ExistingModel) then
+    if CompareText(GetSHA256OfFile(ExistingModel), '{#ModelHash}') = 0 then exit;
+  if DownloadedModel then exit;
+  if GetSpaceOnDisk64(ExpandConstant('{tmp}'), TemporaryFree, TemporarySize) and
+     GetSpaceOnDisk64(Profile, ProfileFree, ProfileSize) then
+    if (TemporaryFree < {#ModelSize}) or (ProfileFree < {#ModelSize}) or
+       ((CompareText(ExtractFileDrive(ExpandConstant('{tmp}')), ExtractFileDrive(Profile)) = 0)
+        and (TemporaryFree < 2 * Int64({#ModelSize}))) then begin
+      Result := '本地模型需要额外磁盘空间。请清理系统盘空间，或返回取消勾选本地模型。';
+      exit;
+    end;
+  DownloadPage.Clear;
+  DownloadPage.Add('{#ModelUrl}', 'yuki-local-model.gguf', '{#ModelHash}');
+  DownloadPage.Show;
+  try
+    try
+      DownloadPage.Download;
+      DownloadedModel := True;
+    except
+      Result := '本地模型下载未完成。可重试，或返回取消勾选本地模型。' + #13#10 + GetExceptionMessage;
+    end;
+  finally
+    DownloadPage.Hide;
+  end;
 end;
 
 function RemoveProfile(const Directory: String): Boolean;

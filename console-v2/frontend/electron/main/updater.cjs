@@ -156,11 +156,18 @@ class Updater {
         signal: AbortSignal.timeout(15000),
       });
       if (!response.ok) throw new Error(`GitHub HTTP ${response.status}`);
-      const asset = releaseAsset(await response.json(), this.state.currentVersion);
+      const release = await response.json();
+      const asset = releaseAsset(release, this.state.currentVersion);
       if (this.stopped) return this.snapshot();
       this.asset = asset;
       if (!asset) return this.set('current');
-      if (this.setupInstall) return this.set('available', {version: asset.version, setupInstall: true});
+      if (this.setupInstall) {
+        const setupName = `yuki-setup-x64-v${asset.version}.exe`;
+        if (!release.assets?.some(item => item.name === setupName && item.state === 'uploaded')) {
+          throw new UpdateError('新版安装包暂不可用，请稍后再试。');
+        }
+        return this.set('available', {version: asset.version, setupInstall: true});
+      }
       return this.set('available', {version: asset.version, size: asset.size});
     } catch (error) {
       if (this.stopped) return this.snapshot();

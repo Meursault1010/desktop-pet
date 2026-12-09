@@ -13,7 +13,7 @@ function statusText(status: UpdateStatus) {
   switch (status.phase) {
     case 'checking': return '正在检查更新…';
     case 'current': return '已是最新版本';
-    case 'available': return ['发现新版本' + version, status.setupInstall ? '请下载新版 Setup 覆盖安装' : formatSize(status.size)].filter(Boolean).join(' · ');
+    case 'available': return ['发现新版本' + version, status.setupInstall ? '请查看发布页的安装版升级说明' : formatSize(status.size)].filter(Boolean).join(' · ');
     case 'downloading': return status.progress === 100 ? '正在准备更新…' : '正在下载更新…';
     case 'ready': return `新版${version} 已下载，安装后会重新打开 Yuki`;
     case 'installing': return '正在退出并安装更新…';

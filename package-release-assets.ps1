@@ -16,6 +16,7 @@ $candidatePackage = Get-Content -LiteralPath (Join-Path $Candidate 'resources/ap
 if ($candidatePackage.version -cne $tag) {
     throw "Candidate app version ($($candidatePackage.version)) must match VERSION ($tag)."
 }
+& (Join-Path $PSScriptRoot 'installer/check-release-payload.ps1') -Candidate $Candidate
 $modelFile=Get-Item -LiteralPath $modelSource -ErrorAction SilentlyContinue
 if(-not $modelFile){throw "Local model not found: $modelSource"}
 if($modelFile.Length -le $chunkSize -or $modelFile.Length -gt 2*$chunkSize){

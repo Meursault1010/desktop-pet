@@ -21,7 +21,7 @@ async function run({window,sidecar,stopAndQuit,quickTools,desktopServices}){
  if(process.env.YUKI_SYSTEM_SMOKE==='1'){
   await check('fresh profile exposes the shipped persona and saves user changes',async()=>{
    const original=await ui('window.yukiHost.workbenchConfig()');
-   assert.match(original.persona,/电子世界/);assert.match(original.memory,/共享角色约定/);
+   assert.match(original.persona,/电子世界/);assert.equal(original.memory,'');
    const updated=await ui(`window.yukiHost.workbenchSet({persona:'测试人设',memory:''})`);
    assert.equal(updated.persona,'测试人设');assert.equal(updated.memory,'');
    await ui(`window.yukiHost.workbenchSet(${JSON.stringify({persona:original.persona,memory:original.memory})})`);
