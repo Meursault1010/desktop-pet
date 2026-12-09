@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#edf3f6">
+  <meta name="description" content="Yuki 是住在 Windows 桌面上的雪。她会散步、陪你聊天，也能帮你专注、提醒待办和划词翻译。">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Yuki · Windows 桌面伙伴">
+  <meta property="og:description" content="一只住在 Windows 桌面上的雪。">
+  <meta property="og:image" content="https://meursault1010.github.io/desktop-pet/assets/cover.webp">
+  <link rel="canonical" href="https://meursault1010.github.io/desktop-pet/">
+  <link rel="icon" href="assets/active.webp">
+  <link rel="stylesheet" href="style.css">
+  <script src="site.js" defer></script>
+  <title>Yuki · Windows 桌面伙伴</title>
+</head>
+<body>
+  <a class="skip" href="#main">跳到内容</a>
+  <header class="nav frame">
+    <a class="brand" href="./" aria-label="Yuki 首页">yuki<span>.</span></a>
+    <nav aria-label="页面导航">
+      <a href="#workbench">工作台</a>
+      <a href="#download">下载</a>
+      <a href="https://github.com/Meursault1010/desktop-pet">GitHub ↗</a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero frame" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <h1 id="hero-title">桌面上，<br>落下一只雪。</h1>
+        <p>Yuki 是一款 Windows 桌面宠物。她会散步、在窗口边歇脚，也能陪你聊天、专注和读书。</p>
+        <a class="button" href="#download">下载 Windows 版 <span aria-hidden="true">↓</span></a>
+      </div>
+      <div class="stage">
+        <div class="ice-field">
+          <img class="sprite" src="assets/yuki.webp" width="435" height="639" alt="银发蓝裙、戴着雪花发饰的 Yuki" fetchpriority="high">
+        </div>
+        <div class="freeze-control">
+          <img src="assets/frozen.webp" width="64" height="64" alt="" id="desktop-icon">
+          <button type="button" id="thaw" hidden aria-controls="desktop-icon" aria-pressed="false">解冻桌面图标</button>
+        </div>
+      </div>
+    </section>
+    <section class="showcase frame spaced" id="workbench" aria-labelledby="workbench-title">
+      <div class="section-copy">
+        <h2 id="workbench-title" data-enter>雪的工作台</h2>
+        <p data-enter>打开工作台，查看雪的状态、调整她的外观与行为，也能管理聊天、专注和每天的待办。</p>
+        <a data-enter href="#tools">看看工作台里的工具 <span aria-hidden="true">↓</span></a>
+      </div>
+      <figure class="workbench-shot" data-enter>
+        <img src="assets/workbench.webp" width="1329" height="995" loading="lazy" alt="Yuki 工作台总览，展示桌宠状态、今日足迹和陪伴节奏">
+      </figure>
+    </section>
+    <section class="film" aria-labelledby="film-title">
+      <div class="frame film-layout">
+        <div class="section-copy">
+          <h2 id="film-title" data-enter>桌面上的一天</h2>
+          <p data-enter>从打招呼、一起专注，到听着音乐跳舞。用 30 秒看看雪如何陪在桌面上。</p>
+        </div>
+        <video data-enter controls playsinline preload="none" poster="assets/film.webp" aria-label="Yuki 桌面上的一天，30 秒介绍影片">
+          <source src="assets/desktop-film.mp4" type="video/mp4">
+          <track kind="captions" src="assets/desktop-film.vtt" srclang="zh" label="简体中文">
+        </video>
+      </div>
+    </section>
+    <section class="features frame spaced" id="tools" aria-labelledby="tools-title">
+      <h2 id="tools-title" data-enter>聊天、专注和阅读</h2>
+      <div class="feature">
+        <img src="assets/assistant.webp" width="1329" height="1056" alt="Yuki AI 助手中的一段问候对话" loading="lazy" data-enter>
+        <div data-enter><h3>和雪聊聊</h3><p>使用内置模型、现有本地服务或自选云端 API。可以修改雪的人设，也能在发送云端附件前查看将要发送的内容。</p></div>
+      </div>
+      <div class="feature">
+        <figure class="notification-plate" data-enter><img src="assets/tools.webp" width="663" height="225" alt="关闭工作台后，Yuki 仍在桌面显示待办提醒" loading="lazy"></figure>
+        <div data-enter><h3>留出一段专注时间</h3><p>开一个专注计时，把待办交给到时提醒。读文档时可以划词翻译，也能在本机提取图片或文档中的文字。</p></div>
+      </div>
+    </section>
+    <section class="download" id="download" aria-labelledby="download-title">
+      <div class="frame download-grid">
+        <div class="section-copy">
+          <h2 id="download-title" data-enter>把雪带回桌面</h2>
+          <p data-enter>适用于 Windows x64。下载应用 ZIP，完整解压后双击 <strong>yuki.exe</strong>。</p>
+          <p data-enter>程序未签名，Windows 可能显示发布者提示。</p>
+        </div>
+        <div class="editions">
+          <article data-enter><h3>轻量版</h3><p>下载应用 ZIP 即可使用桌宠和日常工具。聊天可接入自己的模型服务。</p></article>
+          <article data-enter><h3>搭配本地模型</h3><p>再下载同一发布页的两个模型分卷。将它们放在同一目录，可在应用内合并和校验，无需终端。</p></article>
+          <a class="button" href="https://github.com/Meursault1010/desktop-pet/releases/latest" data-enter>打开最新发布页 <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="footer frame">
+    <a class="brand" href="./" aria-label="回到 Yuki 首页">yuki<span>.</span></a>
+    <nav aria-label="项目链接">
+      <a href="https://github.com/Meursault1010/desktop-pet">源代码</a>
+      <a href="https://github.com/Meursault1010/desktop-pet/blob/master/PRODUCT.md">产品与隐私</a>
+      <a href="https://github.com/Meursault1010/desktop-pet/issues">反馈问题 ↗</a>
+    </nav>
+  </footer>
+</body>
+</html>

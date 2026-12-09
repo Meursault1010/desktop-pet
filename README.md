@@ -1,6 +1,9 @@
-# yuki
-
-**yuki（雪）是住在 Windows 桌面上的可爱伙伴。**她会呼吸、眨眼、散步，也会在桌面图标和窗口边缘歇脚。你可以用她聊天、安排专注时间，或顺手完成日常小工具。
+<div align="center">
+  <h1>Yuki · 雪</h1>
+  <a href="https://meursault1010.github.io/desktop-pet/"><img src="site/assets/cover.png" width="960" alt="Yuki，桌面上落下一只雪。点击查看产品展示页。"></a>
+  <p>住在 Windows 桌面上的雪，会散步、聊天，也会陪你专注。</p>
+  <p><strong><a href="https://meursault1010.github.io/desktop-pet/">产品展示</a></strong> · <a href="https://github.com/Meursault1010/desktop-pet/releases/latest">下载 Windows 版</a> · <a href="CHANGELOG.md">版本记录</a></p>
+</div>
 
 ## 下载
 
