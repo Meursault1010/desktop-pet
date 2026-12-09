@@ -16,7 +16,7 @@ import action_inbetweens as inbetweens
 from action_inbetweens import (FRAME_SIZE, MAX_PREPARED_PAIRS, ROOT, _pending,
                                _prepared, frames, manifest, pair_key, prepare,
                                sample_pose)
-from action_player import catalog, pose_ref
+from action_player import ActionPlayer, catalog, pose_ref
 from pet import PetRenderer, PetState
 
 
@@ -62,8 +62,13 @@ class InbetweenTests(unittest.TestCase):
                     'warm-hands', 'curtsy', 'wave', 'star-wish'):
             action=catalog()[key]
             self.assertTrue(action.get('authored_motion'), key)
-            self.assertTrue(action.get('smoothed'), key)
             self.assertGreater(action['frames'], action['keyframes'], key)
+            if key == 'gaze-far':
+                # The clip ships five generated drawings between its six key poses.
+                self.assertFalse(action.get('smoothed'))
+                self.assertEqual(action['frames'] - action['keyframes'], 5)
+            else:
+                self.assertTrue(action.get('smoothed'), key)
             self.assertFalse(any(pair.startswith(key+':') for pair in data['pairs']), key)
             self.assertNotIn(key, data['source_sha256'])
 
@@ -144,7 +149,7 @@ class InbetweenTests(unittest.TestCase):
         self.assertTrue(curious.get('authored_motion'))
         self.assertEqual(curious['frames'], curious['keyframes']+3)
         self.assertFalse(any(pair.startswith('curious:') for pair in inbetweens.manifest()))
-        for key in ('play-peek','celebrate','affection'):
+        for key in ('play-peek','celebrate'):
             pair=((key,0),(key,1))
             action=catalog()[key]
             self.assertTrue(action.get('authored_motion'), key)
@@ -159,6 +164,21 @@ class InbetweenTests(unittest.TestCase):
         with patch('action_inbetweens.prepare') as decode:
             inbetweens.prefetch([pair])
             decode.assert_called_once()
+
+    def test_affection_plays_five_authored_key_poses_without_flow(self):
+        key = 'affection'
+        action = catalog()[key]
+        self.assertTrue(action.get('authored_motion'))
+        self.assertFalse(action.get('smoothed'))
+        self.assertEqual(action['frames'], 5)
+        self.assertEqual(action['durations'], [300, 370, 870, 570, 500])
+        self.assertFalse(any(pair.startswith(key + ':') for pair in inbetweens.manifest()))
+
+        player = ActionPlayer()
+        player.play(key, now=0)
+        self.assertEqual([player.frame(ms / 1000) for ms in (0, 300, 670, 1540, 2110)],
+                         list(range(action['frames'])))
+        self.assertIsNone(player.frame(2.61))
 
     def test_idle_families_keep_their_optical_flow_permission(self):
         for key in ('comb','sit-neat','prone-rest','sleep','lazy-roll-toward','lazy-roll-away'):

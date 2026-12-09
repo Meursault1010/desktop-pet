@@ -23,6 +23,8 @@
       "description": "默认是轻微呼吸与随机眨眼，间隔穿插梳头、整理衣服、喝茶和伸懒腰等日常小动作，也会哼歌、理鬓发、眺望、倾听、暖手、行礼、招手和许愿。看书会抬起书后停留约 20～35 秒，像阅读待机一样持续呼吸并偶尔抬眼看你。",
       "actions": [
         "blink",
+        "afraid",
+        "angry",
         "comb",
         "dress",
         "read",
@@ -66,6 +68,8 @@
       ],
       "roles": {
         "blink": "基础待机",
+        "afraid": "偶尔受惊的俏皮表情",
+        "angry": "偶尔鼓起脸颊的俏皮表情",
         "leap": "短暂活动后站立",
         "hum": "轻声哼唱",
         "hair-tuck": "整理鬓发",
@@ -93,8 +97,8 @@
         "work",
         "reading-pose-1",
         "reading-pose-2",
-        "dance-rest",
-        "play-sit"
+        "play-sit",
+        "dance-rest"
       ],
       "automatic": [
         "sit-neat",
@@ -114,8 +118,8 @@
         "work": "坐着工作",
         "reading-pose-1": "坐姿阅读",
         "reading-pose-2": "坐姿阅读",
-        "dance-rest": "舞后恢复与坐姿呼吸",
-        "play-sit": "俏皮坐姿变化"
+        "play-sit": "俏皮坐姿变化",
+        "dance-rest": "舞后恢复与坐姿呼吸"
       }
     },
     {

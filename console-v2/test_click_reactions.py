@@ -19,7 +19,7 @@ class ClickTests(unittest.TestCase):
         cls.app.setQuitOnLastWindowClosed(False)
 
     def setUp(self):
-        self.pet = DesktopPet(Preferences())
+        self.pet = DesktopPet(Preferences(size=100))
         self.pet.show()
         self.pet.animator.timer.stop()
 
@@ -37,9 +37,9 @@ class ClickTests(unittest.TestCase):
         buttons = Qt.MouseButton.NoButton if kind == QMouseEvent.Type.MouseButtonRelease else Qt.MouseButton.LeftButton
         return QMouseEvent(kind, point, point+origin, Qt.MouseButton.LeftButton, buttons, Qt.KeyboardModifier.NoModifier)
 
-    def click(self):
-        self.pet.mousePressEvent(self.event(QMouseEvent.Type.MouseButtonPress))
-        self.pet.mouseReleaseEvent(self.event(QMouseEvent.Type.MouseButtonRelease))
+    def click(self, x=125, y=65):
+        self.pet.mousePressEvent(self.event(QMouseEvent.Type.MouseButtonPress, x, y))
+        self.pet.mouseReleaseEvent(self.event(QMouseEvent.Type.MouseButtonRelease, x, y))
 
     def test_single_is_immediate_shy_and_never_jumps_or_moves_window(self):
         origin = self.pet.pos()
@@ -55,10 +55,10 @@ class ClickTests(unittest.TestCase):
 
     def test_qt_double_sequence_only_plays_shy_jelly_once(self):
         with patch.object(self.pet, 'play_click_reaction', wraps=self.pet.play_click_reaction) as play:
-            self.click()
-            self.pet.mouseDoubleClickEvent(self.event(QMouseEvent.Type.MouseButtonDblClick))
-            self.pet.mouseReleaseEvent(self.event(QMouseEvent.Type.MouseButtonRelease))
-            self.assertEqual(play.call_args_list, [unittest.mock.call('shy'), unittest.mock.call('shy')])
+            self.click(y=110)
+            self.pet.mouseDoubleClickEvent(self.event(QMouseEvent.Type.MouseButtonDblClick, y=110))
+            self.pet.mouseReleaseEvent(self.event(QMouseEvent.Type.MouseButtonRelease, y=110))
+            self.assertEqual(play.call_args_list, [unittest.mock.call('body'), unittest.mock.call('shy')])
             self.assertEqual(self.pet.state.action_player.action['id'], 'shy')
             self.assertEqual(self.pet.state.click_reaction.kind, 'shy')
 
@@ -68,10 +68,11 @@ class ClickTests(unittest.TestCase):
         self.pet.mouseMoveEvent(self.event(QMouseEvent.Type.MouseMove, 155, 95))
         self.assertTrue(self.pet.dragged)
         self.assertIsNone(self.pet.state.click_reaction.started)
-        self.assertIsNone(self.pet.state.action_player.action)
+        self.assertEqual(self.pet.state.action_player.action['id'], 'dragged')
         self.pet.hide()
         self.assertIsNone(self.pet.drag_origin)
         self.assertIsNone(self.pet.state.drag_feedback)
+        self.assertIsNone(self.pet.state.action_player.action)
 
     def test_press_is_gesture_neutral_and_drag_uses_smoother_refresh(self):
         self.pet.state.click_reaction.trigger('shy', 120)

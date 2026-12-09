@@ -19,16 +19,22 @@ class VerticalWalkTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_assets_are_full_canvases_split_at_the_sock_top(self):
+    def test_leg_layers_start_at_the_sock_top_and_down_body_keeps_its_hem(self):
         data, bodies, legs = v.rig()
         for key in ('up', 'down'):
             spec = data[key]
             body = bodies[key]
             self.assertEqual((body.width(), body.height()), (256, 256))
-            self.assertGreater(body.toImage().pixelColor(128, 80).alpha(), 0)
+            body_image = body.toImage()
+            self.assertGreater(body_image.pixelColor(128, 80).alpha(), 0)
             cut = int(spec['cut_y'])
-            for x in range(0, 256, 4):
-                self.assertEqual(body.toImage().pixelColor(x, min(255, cut + 4)).alpha(), 0)
+            body_cut = 225 if key == 'down' else cut
+            if key == 'down':
+                # The idle drawing keeps its lace hem past the leg pivots.
+                self.assertTrue(any(body_image.pixelColor(x, y).alpha()
+                                    for y in range(cut, body_cut) for x in range(256)))
+            self.assertFalse(any(body_image.pixelColor(x, y).alpha()
+                                 for y in range(body_cut, 256) for x in range(256)), key)
             for index, leg in enumerate(legs[key]):
                 self.assertEqual((leg.width(), leg.height()), (256, 256))
                 image = leg.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
@@ -114,7 +120,7 @@ class VerticalWalkTests(unittest.TestCase):
             feet = data['feet']
             center = sum(feet) / len(feet)
             for phase in (.25, .75):
-                moves, _, sway, roll, soles = v.sample(name, phase * 48)
+                moves, _, sway, roll, soles = v.sample(name, phase * data['stride'])
                 planted = next(index for index, move in enumerate(moves)
                                if move[3] == 0.)
                 self.assertEqual(moves[planted][1], 0.)
@@ -122,10 +128,11 @@ class VerticalWalkTests(unittest.TestCase):
                 # The body travels over the supporting foot, and the torso
                 # tips in the same direction instead of leaning over the swing.
                 self.assertGreater(sway * (feet[planted] - center), 0.)
-                self.assertGreater(abs(sway), 2.5)
+                # The approved rig reduces torso motion to 35% of the gait setting.
+                self.assertAlmostEqual(abs(sway), data['sway'] * .35)
                 self.assertGreater(sway * roll, 0.)
             for phase in (0., .5):
-                _, _, sway, roll, _ = v.sample(name, phase * 48)
+                _, _, sway, roll, _ = v.sample(name, phase * data['stride'])
                 self.assertAlmostEqual(sway, 0., places=6)
                 self.assertAlmostEqual(roll, 0., places=6)
 

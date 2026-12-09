@@ -74,6 +74,7 @@ function autoImportBuiltin(){
 }
 const {QuickChat}=require('./quick-chat.cjs');
 const quickChat=new QuickChat(assistant, payload=>sidecar.request('speech_update',payload));
+let workbenchReply=null;
 
 protocol.registerSchemesAsPrivileged([{scheme:'yuki',privileges:{standard:true,secure:true,supportFetchAPI:true}}]);
 let window=null,tray=null,sidecar=null,quitting=false,exitWork=null,started=false,startFallback=null,notificationWindow=null,notificationReady=null,notificationTimer=null,timers=null;
@@ -312,21 +313,32 @@ function configureIpc(){
   });
   ipcMain.handle('yuki:ai-chat',async(event,payload)=>{guard(event);
     if(quickChat.busy)throw new Error('yuki 正在回复桌面快捷聊天，请稍等');
-    if(sidecar?.ready)await sidecar.request('wake_sleep',{});
-    if(sidecar?.ready)await sidecar.request('desktop_event',{kind:'thinking',text:'正在准备回复'}).catch(log);
+    if(workbenchReply)throw new Error('请等待当前回复完成');
+    const reply={cancelled:false,streaming:false};
+    workbenchReply=reply;
     let result;const stream=coalesceUpdates(value=>send('yuki:ai-update',value));
-    try{result=await assistant.chat(payload,value=>stream.push(value));}
+    try{
+      if(sidecar?.ready)await sidecar.request('wake_sleep',{});
+      if(!reply.cancelled&&sidecar?.ready)await sidecar.request('desktop_event',{kind:'thinking',text:'正在准备回复'}).catch(log);
+      if(reply.cancelled)throw new Error('回复已停止');
+      reply.streaming=true;
+      result=await assistant.chat(payload,value=>stream.push(value));
+    }
     catch(error){
       if(sidecar?.ready&&!/回复已停止|等待超时/.test(String(error?.message||error)))await sidecar.request('desktop_event',{kind:'error',text:'这次回复没有完成'}).catch(log);
       throw error;
     }
-    finally{stream.flush();}
+    finally{workbenchReply=null;stream.flush();}
     assistant.preferredModel=payload.model;
     if(sidecar?.ready)await sidecar.request('desktop_event',{kind:'done',text:'回复已准备好'}).catch(log);
     if(sidecar?.ready)await sidecar.request('speech_update',{id:payload.id,phase:'done',text:result.text.slice(0,6000)}).catch(log);
     return result;
   });
-  ipcMain.handle('yuki:ai-cancel',async event=>{guard(event);if(!quickChat.busy)assistant.cancel();});
+  ipcMain.handle('yuki:ai-cancel',async event=>{guard(event);
+    if(!workbenchReply)return;
+    workbenchReply.cancelled=true;
+    if(workbenchReply.streaming&&!quickChat.busy)assistant.cancel();
+  });
   ipcMain.handle('yuki:request',async(event,name,payload)=>{guard(event);validate(name,payload);
     if(name==='shutdown')throw new Error('请使用保存并退出');
     if(name==='set_overview_preview'){

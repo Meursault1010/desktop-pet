@@ -13,7 +13,7 @@ from music_timing import follow_tempo
 
 
 class RouteTests(unittest.TestCase):
-    def test_every_dance_frame_has_the_same_visible_height_and_baseline(self):
+    def test_dance_frames_keep_a_stable_visible_height_and_baseline(self):
         from PIL import Image
         folder=Path(__file__).resolve().parent/'assets/actions/music-waltz'
         report=json.loads((folder/'choreography.json').read_text())
@@ -22,7 +22,12 @@ class RouteTests(unittest.TestCase):
                 x=index%report['columns']*256;y=index//report['columns']*256
                 cell=atlas.crop((x,y,x+256,y+256))
                 bbox=cell.getchannel('A').point(lambda a:255 if a>24 else 0).getbbox()
-                self.assertEqual((bbox[1],bbox[3]),(20,233),f'frame {index}')
+                if index == report['frames'] - 1:
+                    # The calibrated dance-rest entry replaces the last drawing.
+                    self.assertAlmostEqual(bbox[1], 20, delta=1)
+                    self.assertAlmostEqual(bbox[3], 233, delta=1)
+                else:
+                    self.assertEqual((bbox[1],bbox[3]),(20,233),f'frame {index}')
         # Both directions use the repaired skin; a dark desktop must not show
         # through the palm or forearm again.
         with Image.open(folder/'atlas.png') as atlas:
@@ -55,10 +60,13 @@ class RouteTests(unittest.TestCase):
             with Image.open(source) as image:
                 expected.append(repair_cell(clean_cell(np.array(image.convert('RGBA'))), check['source']).tobytes())
             self.assertEqual(hashlib.sha256(expected[-1]).hexdigest(),check['cell_sha256'])
+        with Image.open(folder.parent/'dance-rest/01.png') as entry:
+            recovery_entry = entry.tobytes()
         with Image.open(folder/'atlas.png') as atlas:
             for row in track['rows']:
                 index=row['frame'];x=index%report['columns']*256;y=index//report['columns']*256
-                self.assertEqual(atlas.crop((x,y,x+256,y+256)).tobytes(),expected[row['source_frame']])
+                drawing = recovery_entry if index == report['frames'] - 1 else expected[row['source_frame']]
+                self.assertEqual(atlas.crop((x,y,x+256,y+256)).tobytes(), drawing, f'frame {index}')
 
     def test_planted_foot_locks_x_while_the_window_bobs(self):
         data=footwork();rows=data['rows'];scale=data['cell_scale']

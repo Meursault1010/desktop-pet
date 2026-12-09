@@ -41,7 +41,11 @@ async function run({app,window,sidecar,stopAndQuit}) {
     };
     await check('local model discovery through guarded Electron IPC',async()=>{
       const result=await ui('window.yukiHost.aiModels()');assert.ok(result.models.some(id=>id.includes('qwen3.8')));
-      for(let i=0;i<30;i++){if(await ui(`!!document.querySelector('#ai-model')?.value`))return;await wait(100);}throw Error('No selected model');
+      for(let i=0;i<30;i++){
+        if(await ui(`!!document.querySelector('.composer-model-picker button[aria-label^="当前模型："]:not(:disabled)')`))return;
+        await wait(100);
+      }
+      throw Error('No selected model');
     });
     await check('real React chat receives a Chinese persona response',async()=>{
       const answer=await ask('你好，你叫什么名字？用一句话介绍你自己。');assert.match(answer,/雪|yuki/i);assert.doesNotMatch(answer,/<think>/);await capture('ai-real-conversation');
@@ -58,12 +62,14 @@ async function run({app,window,sidecar,stopAndQuit}) {
       await ui(`(()=>{const input=document.querySelector('textarea[aria-label="对话输入"]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,'请详细介绍你喜欢的十种茶。');input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
       for(let i=0;i<30;i++){if(await ui(`!!document.querySelector('button[aria-label="发送消息"]:not(:disabled)')`))break;await wait(50);}
       assert.ok(await ui(`!!document.querySelector('button[aria-label="发送消息"]:not(:disabled)')`),'the send button never became ready after typing');
-      await ui(`document.querySelector('button[aria-label="发送消息"]').click()`);
-      // The fake model keeps streaming for about a second, so wait for the stop button instead of guessing.
-      let streaming=false;
-      for(let i=0;i<40;i++){if(await ui(`!!document.querySelector('button[aria-label="停止回复"]')`)){streaming=true;break;}await wait(50);}
-      assert.ok(streaming,'the reply never entered the streaming state, so there was nothing to stop');
-      await ui(`document.querySelector('button[aria-label="停止回复"]').click()`);
+      const stopped=await ui(`new Promise(resolve=>{
+        const stop=()=>{const button=document.querySelector('button[aria-label="停止回复"]');if(!button)return false;button.click();return true;};
+        const observer=new MutationObserver(()=>{if(stop()){observer.disconnect();clearTimeout(timer);resolve(true);}});
+        const timer=setTimeout(()=>{observer.disconnect();resolve(false);},2000);
+        observer.observe(document.querySelector('.chat-composer'),{subtree:true,childList:true,attributes:true});
+        document.querySelector('button[aria-label="发送消息"]').click();
+      })`);
+      assert.ok(stopped,'the stop button never appeared');
       // The composer stays editable while yuki writes; what has to come back is an enabled send button.
       const released=()=>ui(`!document.querySelector('button[aria-label="停止回复"]')&&!!document.querySelector('button[aria-label="发送消息"]:not(:disabled)')`);
       const state=()=>ui(`JSON.stringify({stop:!!document.querySelector('button[aria-label="停止回复"]'),send:document.querySelector('button[aria-label="发送消息"]')?.disabled??'missing',draft:(document.querySelector('textarea[aria-label="对话输入"]')?.value||'').slice(0,12),error:(document.querySelector('.chat-error')?.textContent||'').slice(0,60),turns:document.querySelectorAll('.chat-turn').length})`);
@@ -77,7 +83,9 @@ async function run({app,window,sidecar,stopAndQuit}) {
       const saved=JSON.parse(fs.readFileSync(file,'utf8')),active=saved.sessions.find(item=>item.id===saved.activeId);
       assert.ok(active.messages.length>=3,'the turns from the checks above survive on disk');
       assert.equal(active.title,active.messages.find(item=>item.role==='user').content.slice(0,40));
-      assert.ok(await ui(`[...document.querySelectorAll('.chat-session button')].some(button=>button.textContent.includes('你好，你叫什么名字'))`));
+      await ui(`document.querySelector('button[aria-label="查看历史对话"]').click()`);
+      assert.ok(await ui(`[...document.querySelectorAll('#assistant-history-panel.is-open .assistant-history-select')].some(button=>button.textContent.includes('你好，你叫什么名字'))`));
+      await ui(`document.querySelector('button[aria-label="关闭历史对话"]').click()`);
     });
     await check('markdown answers render as blocks and cannot inject markup',async()=>{
       // The fake model answers this prompt with headings, lists, a code fence and a poisoned link,

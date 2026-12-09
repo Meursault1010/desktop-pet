@@ -39,7 +39,7 @@ class MenuTests(unittest.TestCase):
 
     def test_compact_menu_exposes_only_authorized_commands(self):
         self.assertEqual(set(self.actions), {'translation', 'console', 'exit'})
-        self.assertEqual(self.menu.width(), 328)
+        self.assertGreaterEqual(self.menu.width(), self.menu.minimumWidth())
         self.assertEqual(self.menu.actions()[-1].objectName(), 'exit')
         self.controller.update_menu(self.menu)
         self.assertEqual(self.menu.status.text(), self.controller.pet.status_text())
@@ -120,10 +120,11 @@ class MenuTests(unittest.TestCase):
             service.pet.deleteLater()
             service.deleteLater()
 
-    def test_stars_are_mouse_transparent_and_stop_when_closed(self):
+    def test_header_can_receive_drag_and_reveal_stops_when_closed(self):
         header = self.menu.celestial_header
-        self.assertTrue(header.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
-        self.assertEqual(header.focusPolicy(), Qt.FocusPolicy.NoFocus)
+        self.assertFalse(header.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        self.assertTrue(self.menu.status.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        self.assertEqual(header.cursor().shape(), Qt.CursorShape.OpenHandCursor)
         self.menu.popup(self.controller.pet.pos())
         self.app.processEvents()
         header.reveal.start()

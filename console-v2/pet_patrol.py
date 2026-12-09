@@ -69,7 +69,6 @@ class Patrol:
         self.demo = False
         self.demo_at = None
         self.demo_until = 0.
-        self.demo_restore_idle = False
         self.support_position = None
         self.support_stage = ''
         self.phase = 'idle'
@@ -852,9 +851,9 @@ class Patrol:
     def begin_edge(self, now, *, demo=False):
         """Approach a side at the current height; only then acquire a grip."""
         p, edge = self.pet, self.pet.state.edge_attachment
-        if edge is None or (not self.exploring and demo):
+        if edge is None:
             return False
-        passive = not self.exploring
+        passive = not (self.exploring or demo)
         if not demo and passive and not p.preferences.autonomous_windows:
             return False
         if not demo and not self.policy.available('edge',now,exploring=self.exploring,
@@ -958,8 +957,19 @@ class Patrol:
     def demo_edge(self, now=None):
         """Force one visible side climb without waiting for a random patrol."""
         now = time.monotonic() if now is None else now
-        self.demo_restore_idle = not self.exploring
-        self.start_once(now)
+        if self.blocked(ignore_sleep=True, ignore_support=True):
+            raise ValueError('请先结束拖动、音乐动作、安静或暂停状态，再演示攀爬')
+        self.cancel(now)
+        self.release_depth()
+        if self.icons.target:
+            self.icons.wake('演示攀爬，离开当前图标')
+        state = self.pet.state
+        if state.edge_attachment and state.edge_attachment.active:
+            state.edge_attachment.release(cooldown=0)
+        state.sleep.wake(self.pet, '演示攀爬', now)
+        state.action_player.stop()
+        state.ambient.current = None
+        state.ambient.next_at = now+8
         self.demo = True
         self.demo_at = now+.05
         self.demo_until = now+4.
@@ -975,10 +985,9 @@ class Patrol:
         self.demo = False
         self.demo_at = None
         self.demo_until = 0.
-        if self.demo_restore_idle:
-            self.exploring = False
+        self.edge_retry_at = self.edge_retry_until = 0.
+        if not self.exploring:
             self.next_intent = '演示结束，恢复待机'
-        self.demo_restore_idle = False
 
     def begin_sleep_site(self, now):
         """One optional short approach; SleepCycle owns all sleep and wake logic."""
@@ -1043,8 +1052,7 @@ class Patrol:
         if not self.active and (self.exploring or self.demo):
             if self.demo and self.demo_at is not None and now >= self.demo_at:
                 if now > self.demo_until:
-                    self.demo = False
-                    self.demo_at = None
+                    self.finish_demo()
                     self.reason = '附近没有可抓取的侧边，演示结束'
                     self.next_at = now+5
                     self.pet.state_changed.emit()

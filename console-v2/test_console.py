@@ -149,6 +149,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_mouse_click_drag_and_boundaries(self):
         pet = self.controller.pet
+        self.controller.set_preference('size', 100)
         self.controller.set_preference('paused', True)
         QTest.mouseClick(pet, Qt.MouseButton.LeftButton, pos=QPoint(90, 110))
         self.assertEqual(pet.state.action_player.action['id'], 'smile')
@@ -254,9 +255,10 @@ class ConsoleTests(unittest.TestCase):
     def test_corrupt_settings_and_screen_recovery(self):
         preferences = normalize({'size': 'invalid', 'speed': -10, 'opacity': 0,
                                  'activity': '未知', 'quiet': 'false', 'greeting': 'false'})
-        self.assertEqual(preferences.size, 100)
+        self.assertEqual(preferences.size, Preferences().size)
         self.assertEqual(preferences.speed, 10)
-        self.assertEqual(preferences.opacity, 30)
+        self.assertEqual(preferences.opacity, 0)
+        self.assertEqual(preferences.visible_opacity, Preferences().visible_opacity)
         self.assertEqual(preferences.activity, '默认')
         self.assertFalse(preferences.quiet)
         self.assertFalse(preferences.greeting)

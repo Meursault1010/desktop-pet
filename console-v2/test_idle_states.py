@@ -28,13 +28,16 @@ class IdleStateTests(unittest.TestCase):
         mirror = [{**action, 'atlas': action['atlas'].removesuffix('.webp') + '.png',
                    'poster': action['poster'].removesuffix('.webp') + '.png'} for action in public]
         self.assertEqual(list(catalog().values()), mirror)
+        ambient_actions = set(IDLE_ACTIONS) | {'afraid', 'angry'}
+        special_categories = {'afraid': '情绪', 'angry': '情绪', 'play-sit': '自主玩耍'}
         seen = []
         for state in STATES.values():
             for key in state['actions']:
                 seen.append(key)
                 self.assertEqual(catalog()[key]['idle_state'], state['id'])
-                self.assertEqual(catalog()[key]['idle_automatic'], key in IDLE_ACTIONS)
-                self.assertEqual(catalog()[key]['category'], state['name']+'待机')
+                self.assertEqual(catalog()[key]['idle_automatic'], key in ambient_actions, key)
+                self.assertEqual(catalog()[key]['category'],
+                                 special_categories.get(key, state['name']+'待机'), key)
         self.assertEqual(len(seen), len(set(seen)))
         self.assertEqual(posture_for('eat'), 'sit')
         self.assertEqual(posture_for('work'), 'sit')
@@ -46,6 +49,7 @@ class IdleStateTests(unittest.TestCase):
         for seed in range(25):
             with patch('idle_actions.random', random.Random(seed)):
                 idle = IdleActions()
+                idle.next_rare_at = float('inf')
                 picks = [idle.choose(catalog()) for _ in IDLE_ACTIONS]
             self.assertEqual({posture_for(key) for key in picks[:3]}, {'stand', 'sit', 'prone'})
             self.assertEqual(set(picks), set(IDLE_ACTIONS))

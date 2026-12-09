@@ -20,7 +20,20 @@ class ProtocolTests(unittest.TestCase):
     def start_backend(self):
         self.messages = queue.Queue()
         environment = dict(os.environ, QT_QPA_PLATFORM='offscreen', PYTHONIOENCODING='utf-8')
-        self.process = subprocess.Popen([sys.executable, '-u', '-B', 'pet_backend.py',
+        # Leave timers on the real monotonic clock while keeping daily routines
+        # from competing with action assertions based on the machine's hour.
+        backend = (
+            'from datetime import datetime; import runpy; '
+            'from unittest.mock import patch; '
+            'import daily_routine, pet_patrol, pet_sleep; '
+            'clock = type("TestClock", (datetime,), '
+            '{"now": classmethod(lambda cls: cls(2026, 1, 1, 10))}); '
+            'patch.object(daily_routine, "datetime", clock).start(); '
+            'patch.object(pet_patrol, "datetime", clock).start(); '
+            'patch.object(pet_sleep, "datetime", clock).start(); '
+            'runpy.run_module("pet_backend", run_name="__main__")'
+        )
+        self.process = subprocess.Popen([sys.executable, '-u', '-B', '-c', backend,
                                          '--settings-file', self.settings],
                                         cwd=Path(__file__).parent, env=environment,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -154,7 +167,19 @@ class ProtocolTests(unittest.TestCase):
         error = self.stop_backend()
         self.assertEqual(self.process.returncode, 0, error)
 
+    def test_demo_climb_does_not_start_continuous_patrol(self):
+        for command in ('patrol_once', 'stop_patrol'):
+            response = self.request(command)
+            self.assertFalse(response['ok'])
+            self.assertEqual(response['error'], '不支持的操作')
+        demo = self.request('demo_climb')
+        self.assertTrue(demo['ok'], demo.get('error'))
+        patrol = demo['state']['patrol']
+        self.assertFalse(patrol['exploring'])
+        self.assertEqual(patrol['reason'], '演示边缘攀爬')
+
     def test_tool_status_performances_and_companion_commands(self):
+        self.assertTrue(self.request('set_preference', {'key': 'random_movement', 'value': False})['ok'])
         thinking = self.request('desktop_event', {'kind': 'thinking', 'text': '工具状态'})
         self.assertTrue(thinking['ok'])
         self.assertIn('工具状态', thinking['state']['status'])

@@ -279,11 +279,30 @@ class PetPhysicsIntegration(unittest.TestCase):
         self.pet.animator.timer.stop()
 
     def tearDown(self):
+        from PySide6.QtCore import QEvent
+
         self.clock_patch.stop()
         self.pet.close()
+        self.pet.snap_preview.shutdown()
+        self.pet.snap_preview.deleteLater()
         self.pet.deleteLater()
-        self.app.sendPostedEvents(None, 0)
+        self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.app.processEvents()
+
+    def test_surface_scan_stays_owned_until_thread_finishes(self):
+        preview = self.pet.snap_preview
+        with patch('snap_preview.SurfaceScanner.start') as start:
+            preview.request_surfaces(force=True)
+            scanner = preview.surface_scanner
+            self.assertIsNotNone(scanner)
+            scanner.completed.emit([])
+            self.assertIs(preview.surface_scanner, scanner)
+            preview.request_surfaces(force=True)
+            preview.shutdown()
+            scanner.finished.emit()
+            preview.request_surfaces(force=True)
+        start.assert_called_once()
+        self.assertIsNone(preview.surface_scanner)
 
     def test_regrab_hide_home_and_resize_cancel(self):
         from PySide6.QtCore import QPointF, Qt

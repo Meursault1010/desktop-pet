@@ -47,19 +47,23 @@ class BehaviorUpgradeTests(unittest.TestCase):
 
     def test_click_zones_headpat_and_repeated_jelly(self):
         pet = self.pet
-        QTest.mouseClick(pet, Qt.MouseButton.LeftButton, pos=QPoint(90, 110))
+        center = pet.width() // 2
+        body = QPoint(center, round(pet.height() * 110 / 190))
+        head = QPoint(center, round(pet.height() * 30 / 190))
+        feet = QPoint(center, round(pet.height() * 175 / 190))
+        QTest.mouseClick(pet, Qt.MouseButton.LeftButton, pos=body)
         self.assertEqual(pet.click_zone, 'body')
         self.assertEqual(pet.state.action_player.action['id'], 'smile')
-        QTest.mouseClick(pet, Qt.MouseButton.LeftButton, pos=QPoint(90, 30))
+        QTest.mouseClick(pet, Qt.MouseButton.LeftButton, pos=head)
         self.assertEqual(pet.click_zone, 'shy')
         self.assertEqual(pet.state.action_player.action['id'], 'shy')
-        QTest.mouseClick(pet, Qt.MouseButton.LeftButton, pos=QPoint(90, 175))
+        QTest.mouseClick(pet, Qt.MouseButton.LeftButton, pos=feet)
         self.assertEqual(pet.click_zone, 'feet')
         self.assertEqual(pet.state.action_player.action['id'], 'clicked')
 
-        QTest.mousePress(pet, Qt.MouseButton.LeftButton, pos=QPoint(90, 30))
+        QTest.mousePress(pet, Qt.MouseButton.LeftButton, pos=head)
         pet.press_started = time.monotonic() - .5
-        QTest.mouseRelease(pet, Qt.MouseButton.LeftButton, pos=QPoint(90, 30))
+        QTest.mouseRelease(pet, Qt.MouseButton.LeftButton, pos=head)
         self.assertEqual(pet.state.action_player.action['id'], 'affection')
         self.assertEqual(pet.state.click_reaction.kind, 'headpat')
         # Click feedback must not wait for the counter file to reach the disk.
@@ -182,6 +186,7 @@ class BehaviorUpgradeTests(unittest.TestCase):
 
     def test_window_perch_rejects_busy_states_and_leaps_to_foreground_top(self):
         pet = self.pet
+        pet.move(120, 400)
         edge = SimpleNamespace(active=False, started=None, message='', poses=SimpleNamespace(bounds=None))
         def attach(candidate, autonomous=False):
             edge.active, edge.started = True, 1
@@ -215,6 +220,7 @@ class BehaviorUpgradeTests(unittest.TestCase):
 
     def test_perch_leap_falls_if_the_window_disappears_mid_air(self):
         pet = self.pet
+        pet.move(120, 400)
         edge = SimpleNamespace(active=False, started=None, message='', poses=SimpleNamespace(bounds=None))
         edge.attach = lambda candidate, autonomous=False: True
         edge.release = lambda cooldown=0: None
@@ -269,7 +275,7 @@ class ToolStatusTempoTests(unittest.TestCase):
         self.assertEqual(STATUS_PERFORMANCES['working'][3], .95)
         self.assertEqual(STATUS_PERFORMANCES['waiting'][3], .7)
         self.assertEqual(STATUS_PERFORMANCES['done'][3], .7)
-        self.assertEqual(STATUS_PERFORMANCES['error'][3], .8)
+        self.assertEqual(STATUS_PERFORMANCES['error'][3], 1.)
         self.assertFalse(STATUS_PERFORMANCES['done'][2])
 
 

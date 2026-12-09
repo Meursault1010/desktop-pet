@@ -28,6 +28,7 @@ class AmbientTests(unittest.TestCase):
 
     def test_bag_covers_all_existing_daily_actions(self):
         scheduler = IdleActions()
+        scheduler.next_rare_at = float('inf')
         self.assertTrue(set(IDLE_ACTIONS).issubset(catalog()))
         self.assertEqual({scheduler.choose(catalog()) for _ in IDLE_ACTIONS}, set(IDLE_ACTIONS))
 
@@ -93,6 +94,7 @@ class AmbientTests(unittest.TestCase):
     def test_period_favourites_do_not_crowd_out_other_actions(self):
         for period in schedule():
             scheduler = IdleActions()
+            scheduler.next_rare_at = float('inf')
             scheduler.set_period(period)
             expected = (set(period.get('only', IDLE_ACTIONS)) | set(period['preferred'])) & set(IDLE_ACTIONS)
             choices = [scheduler.choose(catalog()) for _ in expected]
@@ -140,7 +142,7 @@ class AmbientTests(unittest.TestCase):
             self.assertTrue(action['idle_automatic'])
             self.assertTrue(action['scale_calibrated'])
             self.assertFalse(action.get('ground_idle'))
-            self.assertTrue(action.get('smoothed'), key)
+            self.assertEqual(bool(action.get('smoothed')), key != 'gaze-far', key)
             self.assertGreater(action['frames'], action['keyframes'], key)
             self.assertTrue(2200 <= sum(action['durations']) <= 3200, key)
             self.assertEqual(public[key]['idle_role'], action['idle_role'])

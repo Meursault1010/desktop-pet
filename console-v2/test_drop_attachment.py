@@ -196,6 +196,7 @@ class DropTests(unittest.TestCase):
   full=WindowSurface(1,2,(0,0,800,800),(0,0,800,800),(0,0,800,800),True,True)
   self.assertEqual(self.edge.choices([full])[0][0].kind,'corner')
  def test_real_mouse_drag_tracks_pointer_and_cleans_up(self):
+  self.c.set_preference('size',100)
   self.c.set_preference('auto_snap',False);self.pet.move(200,200)
   def event(kind,local,global_pos,button,buttons):
    return QMouseEvent(kind,QPointF(*local),QPointF(*global_pos),button,buttons,Qt.KeyboardModifier.NoModifier)
@@ -240,8 +241,13 @@ class DropTests(unittest.TestCase):
    self.assertTrue(settle_drop(self.pet,QPoint(420,370)))
   self.assertEqual(self.icons.phase,'sleeping')
  def test_hide_cancels_drag_and_preserves_size(self):
-  self.pet.state.drag_feedback=DragFeedback((90,110));self.pet.setFixedSize(420,440);self.pet.drag_origin=QPoint(210,220)
-  self.pet.hide();self.assertIsNone(self.pet.state.drag_feedback);self.assertIsNone(self.pet.drag_origin);self.assertEqual(self.pet.width(),180)
+  size=self.pet.size()
+  self.pet.state.drag_feedback=DragFeedback((90,110),compact=True)
+  self.pet.drag_origin=QPoint(45,55)
+  self.pet.hide()
+  self.assertIsNone(self.pet.state.drag_feedback)
+  self.assertIsNone(self.pet.drag_origin)
+  self.assertEqual(self.pet.size(),size)
  def test_missing_image_can_arrive_without_approach(self):
   self.icons.cache_images={};self.icons.start('drop-icon',instant=True,auto_pose=True)
   self.assertEqual(self.icons.phase,'sleeping')
@@ -272,23 +278,27 @@ class DropTests(unittest.TestCase):
   self.assertFalse(preview.isVisible())
 
  def test_ghost_matches_edge_and_does_not_intercept_input(self):
-  self.edge.options['screens']=False
-  self.pet.state.drag_feedback=DragFeedback((90,110))
-  landing=min(self.edge.choices([self.surface]),key=lambda item:item[0].distance)[0]
-  dx,dy=self.pet.state.drag_feedback.body_origin()
-  self.pet.move(round(landing.position[0]-(dx-10)),round(landing.position[1]-(dy-25)))
-  self.pet.setFixedSize(420,440)
-  point=QPoint(*(round(v) for v in landing.anchor))
   preview=self.pet.snap_preview
-  preview.surfaces=[self.surface];preview.surfaces_at=time.monotonic()
-  with patch('snap_preview.visible_surfaces',return_value=[self.surface]):preview.probe(point)
-  self.assertTrue(preview.isVisible())
-  predicted=preview.pos()
+  self.edge.options['screens']=False
   self.assertTrue(preview.windowFlags() & Qt.WindowType.WindowTransparentForInput)
-  self.pet.end_drag_feedback()
-  self.assertTrue(self.edge.on_drop([self.surface],point))
-  self.assertEqual(self.pet.pos(),predicted)
-  preview.clear()
+  for size in (50,100):
+   with self.subTest(size=size):
+    self.c.set_preference('size',size)
+    self.edge.release()
+    self.pet.state.drag_feedback=DragFeedback((90,110),compact=True)
+    landing=next(item[0] for item in self.edge.choices([self.surface]) if item[0].kind=='top')
+    self.pet.move(*(round(v) for v in landing.position))
+    point=QPoint(*(round(v) for v in landing.anchor))
+    preview.surfaces=[self.surface]
+    preview.surfaces_at=time.monotonic()
+    preview.last_probe=0
+    preview.probe(point)
+    self.assertTrue(preview.isVisible())
+    predicted=preview.pos()
+    self.pet.end_drag_feedback()
+    self.assertTrue(settle_drop(self.pet,point,cached_only=True))
+    self.assertEqual(self.pet.pos(),predicted)
+    preview.clear()
 
 class DragArtTests(unittest.TestCase):
  @classmethod

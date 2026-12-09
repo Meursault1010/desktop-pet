@@ -30,6 +30,7 @@ class RoutineTests(unittest.TestCase):
         for period in schedule():
             self.assertTrue(set(period['preferred']).issubset(available))
         ambient = IdleActions()
+        ambient.next_rare_at = float('inf')
         ambient.set_period(schedule()[0])
         choices = [ambient.choose(available) for _ in range(40)]
         self.assertTrue(set(choices).issubset(schedule()[0]['only']))

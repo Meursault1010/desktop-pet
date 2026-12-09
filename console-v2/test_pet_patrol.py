@@ -19,6 +19,9 @@ from locomotion import walking_speed
 from pet_patrol import Patrol, due_meal
 
 
+retired_continuous_patrol = unittest.skip('Manual continuous patrol was removed in b9f596f')
+
+
 class MealTests(unittest.TestCase):
     def test_windows_receipts_and_new_day(self):
         for hour, key in ((7,'breakfast'),(8,'breakfast'),(12,'lunch'),(13,'lunch'),(18,'dinner'),(19,'dinner')):
@@ -74,6 +77,7 @@ class PatrolTests(unittest.TestCase):
         self.app.processEvents()
         self.tmp.cleanup()
 
+    @retired_continuous_patrol
     def test_patrol_is_persistent_and_stop_restores_daily_schedule(self):
         preferences=self.pet.preferences
         self.life.start_once(self.now)
@@ -86,6 +90,18 @@ class PatrolTests(unittest.TestCase):
         self.assertFalse(self.life.exploring)
         self.assertFalse(self.life.active)
         self.assertEqual(self.pet.preferences,preferences)
+
+    def test_climb_demo_times_out_without_entering_continuous_patrol(self):
+        self.life.demo_edge(self.now)
+        self.assertTrue(self.life.demo)
+        self.assertFalse(self.life.exploring)
+        with patch.object(self.life, 'begin_edge', return_value=False) as attempt:
+            self.life.tick(self.now + 1, .016, self.at)
+            attempt.assert_called_once_with(self.now + 1, demo=True)
+            self.life.tick(self.now + 5, .016, self.at)
+        self.assertFalse(self.life.demo)
+        self.assertFalse(self.life.exploring)
+        self.assertFalse(self.life.active)
 
     def engage_back_layer(self):
         self.life.depth.mode='back'
@@ -100,36 +116,32 @@ class PatrolTests(unittest.TestCase):
         self.assertTrue(self.pet.mask().isEmpty())
 
     def test_user_wake_releases_stale_back_layer(self):
-        self.life.start_once(self.now)
         self.engage_back_layer()
         self.pet.wake_icon_sleep()
         self.assert_depth_released()
 
     def test_user_interrupt_releases_stale_back_layer(self):
-        self.life.start_once(self.now)
         self.engage_back_layer()
         self.life.interrupt('click',self.now+1)
         self.assert_depth_released()
 
     def test_blocked_tick_releases_stale_back_layer(self):
-        self.life.start_once(self.now)
         self.engage_back_layer()
         self.pet.preferences=replace(self.pet.preferences,quiet=True)
         self.life.tick(self.now+1,.03,self.at)
         self.assert_depth_released()
 
     def test_quiet_preference_releases_stale_back_layer(self):
-        self.life.start_once(self.now)
         self.engage_back_layer()
         self.pet.apply_preferences(replace(self.pet.preferences,quiet=True))
         self.assert_depth_released()
 
-    def test_restarting_patrol_releases_stale_back_layer(self):
-        self.life.start_once(self.now)
+    def test_starting_climb_demo_releases_stale_back_layer(self):
         self.engage_back_layer()
-        self.life.start_once(self.now+1)
+        self.life.demo_edge(self.now+1)
         self.assert_depth_released()
 
+    @retired_continuous_patrol
     def test_stop_schedules_a_follow_up_icon_errand(self):
         self.icon()
         self.life.policy.quiet_until=self.now+300
@@ -140,6 +152,7 @@ class PatrolTests(unittest.TestCase):
         self.assertLessEqual(self.life.policy.quiet_until,self.now)
         self.assertIn('图标',self.life.next_intent)
 
+    @retired_continuous_patrol
     def test_stop_follow_up_goes_to_an_icon_even_when_idle_recently(self):
         icon=self.icon()
         self.life.start_once(self.now)
@@ -156,13 +169,12 @@ class PatrolTests(unittest.TestCase):
         self.assertTrue(self.life.active)
 
     def test_patrol_randomly_selects_walks_and_all_existing_icon_stories(self):
-        self.life.start_once(self.now)
-        self.life.first_walk=False
         kinds=set()
-        from PySide6.QtCore import QRect
+        from play_policy import PlayPolicy
         icon={'id':'sample','rect':(400,200,48,48)}
         for chosen in ('observe','read','lean','orbit','peek','perch'):
             self.life.cancel(self.now)
+            self.life.policy=PlayPolicy()
             self.life.next_at=0
             with patch.object(self.life,'icon_destination',return_value=(30,icon,(310,220),self.pet.screen())), \
                  patch.object(self.life,'route_exposed',return_value=True), \
@@ -173,12 +185,11 @@ class PatrolTests(unittest.TestCase):
                 self.life.tick(self.now,.03,self.at)
                 # Perch may safely fall back when no usable support image exists.
                 self.assertIn(self.life.kind,(chosen,'observe',''))
-                self.assertTrue(self.life.exploring)
+                self.assertFalse(self.life.exploring)
                 kinds.add(chosen)
         self.assertEqual(len(kinds),6)
 
     def test_patrol_samples_new_destinations_and_preserves_safety(self):
-        self.life.start_once(self.now)
         samples={self.life.random_destination() for _ in range(40)}
         self.assertGreater(len(samples-{None}),5)
         with patch.object(self.life,'route_exposed',return_value=False):
@@ -186,11 +197,10 @@ class PatrolTests(unittest.TestCase):
         self.pet.preferences=replace(self.pet.preferences,paused=True)
         self.life.tick(self.now,.03,self.at)
         self.assertFalse(self.life.active)
-        self.assertTrue(self.life.exploring)
-        self.life.stop(self.now)
         with self.assertRaises(ValueError):
-            self.life.start_once(self.now)
+            self.life.demo_edge(self.now)
 
+    @retired_continuous_patrol
     def test_explicit_patrol_walks_before_ambient_can_take_the_slot(self):
         self.life.start_once(self.now)
         self.pet.state.ambient.next_at = 0
@@ -210,24 +220,22 @@ class PatrolTests(unittest.TestCase):
         self.assertGreater(self.pet.state.gait_clock,0)
         self.assertIsNone(self.pet.state.action_player.action)
 
-    def test_invalid_icon_falls_back_to_walk_but_never_crosses_obstacles(self):
-        self.life.start_once(self.now)
-        self.life.first_walk=False
+    def test_invalid_icon_cancels_passive_visit_before_moving(self):
         icon={'id':'sample','rect':(400,200,48,48)}
+        origin=self.pet.pos()
         with patch.object(self.life,'icon_destination',return_value=(30,icon,(310,220),self.pet.screen())), \
              patch.object(self.life,'beside_icon',return_value=None), \
-             patch.object(self.life,'random_destination',return_value=(370,200)), \
+             patch.object(self.life,'random_destination') as random_destination, \
              patch('pet_patrol.random.random',return_value=0), \
              patch('pet_patrol.random.choice',return_value='observe'):
             self.life.tick(self.now+.3,.03,self.at)
-        self.assertEqual(self.life.kind,'stroll')
-        self.assertEqual(self.life.phase,'observing')
+        random_destination.assert_not_called()
         self.assertIsNone(self.life.target)
-        with patch.object(self.life,'route_exposed',return_value=False):
-            self.life.fallback_stroll(self.now+1,'no icon space')
+        self.assertEqual(self.pet.pos(),origin)
         self.assertFalse(self.life.active)
-        self.assertTrue(self.life.exploring)
+        self.assertFalse(self.life.exploring)
 
+    @retired_continuous_patrol
     def test_free_patrol_crosses_windows_but_icon_interactions_stay_exposed(self):
         destination=(self.pet.x()+80,self.pet.y())
         with patch.object(self.life,'exposed',return_value=False):
@@ -240,6 +248,7 @@ class PatrolTests(unittest.TestCase):
             self.assertFalse(self.life.route_exposed(destination,self.pet.screen()))
             self.assertTrue(self.life.route_exposed(destination,self.pet.screen(),through_windows=True))
 
+    @retired_continuous_patrol
     def test_start_patrol_wakes_sleep_before_waiting_for_wake_transition(self):
         self.pet.state.sleep.phase='asleep'
         self.pet.state.sleep.started=self.now-10
@@ -264,7 +273,6 @@ class PatrolTests(unittest.TestCase):
         self.life.tick(until+.1,.03,self.at)
 
     def test_free_walks_never_move_up_without_support(self):
-        self.life.start_once(self.now)
         origin_y=self.pet.y()
         positions=[self.life.random_destination() for _ in range(100)]
         self.assertTrue(any(p is not None for p in positions))
@@ -279,6 +287,7 @@ class PatrolTests(unittest.TestCase):
         self.assertEqual(self.pet.y(),origin_y)
         self.assertFalse(self.life.active)
 
+    @retired_continuous_patrol
     def test_explicit_start_leaves_existing_manual_icon_hold(self):
         self.life.icons.target=self.icon()
         self.life.icons.phase='sleeping'
@@ -289,21 +298,17 @@ class PatrolTests(unittest.TestCase):
     def test_all_six_icon_poses_are_used_and_top_poses_climb_then_descend(self):
         from PySide6.QtGui import QImage,QColor
         from icon_sleep import NEW_POSES
+        from play_policy import PlayPolicy
         icon=self.icon()
         image=QImage(48,48,QImage.Format.Format_RGBA8888)
         image.fill(QColor('#78abc8'))
         self.life.icons.cache_images[icon['id']]=image
         for pose in NEW_POSES:
             with self.subTest(pose=pose):
-                self.life.stop(self.now)
-                self.life.policy.recent.clear()
-                self.life.policy.stories.clear()
-                self.life.policy.icons.clear()
+                self.life.suspend(self.now)
+                self.life.policy=PlayPolicy()
                 self.pet.move(250,200)
-                self.life.start_once(self.now)
-                self.life.first_walk=False
                 self.life.next_at=0
-                self.life.next_passage=self.now+10000
                 self.life.record_pet_click(self.now)
                 with patch.object(self.life,'icon_destination',return_value=(0,icon,(250,200),self.pet.screen())), \
                      patch('pet_patrol.random.random',return_value=.4), \
@@ -318,6 +323,8 @@ class PatrolTests(unittest.TestCase):
                 if climbed:
                     self.assertEqual(self.pet.state.action_player.action['id'],'play-climb-up')
                     self.finish_action()
+                if self.life.lean_intro:
+                    self.finish_action()
                 self.assertEqual(self.life.phase,'resting')
                 self.assertEqual(self.life.icons.side,pose)
                 self.assertFalse(self.life.blocked())
@@ -329,16 +336,15 @@ class PatrolTests(unittest.TestCase):
                     self.assertFalse(self.life.active)
                 self.now+=100
 
-    def test_autonomous_edge_grip_approaches_at_same_height_and_releases_on_stop(self):
+    def test_demo_edge_grip_approaches_at_same_height_and_releases_on_suspend(self):
         from edge_geometry import Landing
-        from unittest.mock import Mock
         edge=self.pet.state.edge_attachment
         landing=Landing('climb-left',(400,200),'left',(450,260),100,(180,700),260)
         candidate=(landing,None,self.pet.screen(),self.pet.screen_area().getRect())
-        self.life.start_once(self.now)
+        self.life.demo_edge(self.now)
         self.pet.snap_preview.surfaces_at=self.now
         with patch.object(self.pet.snap_preview,'request_surfaces'),patch.object(edge,'choices',return_value=[candidate]):
-            self.assertTrue(self.life.begin_edge(self.now))
+            self.assertTrue(self.life.begin_edge(self.now, demo=True))
         self.assertEqual(self.life.destination[1],self.pet.y())
         self.pet.move(*self.life.destination)
         self.life.arrived(self.now+1)
@@ -346,7 +352,7 @@ class PatrolTests(unittest.TestCase):
         self.assertEqual(self.life.phase,'edge_hold')
         self.assertFalse(self.life.blocked())
         self.assertLessEqual(edge.crawl_target,edge.parameter)
-        self.life.stop(self.now+2)
+        self.life.suspend(self.now+2)
         self.assertFalse(edge.active)
 
     def test_passive_window_edge_walks_at_same_height_and_releases(self):
@@ -404,6 +410,7 @@ class PatrolTests(unittest.TestCase):
             with patch.object(edge, 'choices', return_value=[(landing, maximized, screen, (300, 150, 300, 400))]):
                 self.assertFalse(self.life.begin_edge(self.now))
 
+    @retired_continuous_patrol
     def test_window_switch_off_keeps_active_patrol_screen_edges(self):
         self.pet.move(80, 200)
         self.life.start_once(self.now)
@@ -479,6 +486,7 @@ class PatrolTests(unittest.TestCase):
         begin_edge.assert_not_called()
         self.assertNotEqual(self.life.kind, 'edge')
 
+    @retired_continuous_patrol
     def test_back_layer_can_interact_with_hidden_icon_without_front_layer_teleport(self):
         icon=self.icon()
         self.life.start_once(self.now)
@@ -491,6 +499,7 @@ class PatrolTests(unittest.TestCase):
         self.life.cancel(self.now+1)
         self.assertEqual(self.life.depth.mode,'back')
 
+    @retired_continuous_patrol
     def test_hidden_visits_choose_icons_behind_the_top_window(self):
         exposed=self.icon()
         hidden=dict(id='hidden-icon',name='Hidden folder',folder=True,
@@ -503,6 +512,7 @@ class PatrolTests(unittest.TestCase):
         self.assertEqual(candidate[1]['id'],'hidden-icon')
         self.assertIsNotNone(self.life.icon_destination())
 
+    @retired_continuous_patrol
     def test_back_layer_errand_ignores_the_normal_icon_chance(self):
         from PySide6.QtGui import QColor,QImage
         exposed=self.icon()
@@ -529,6 +539,7 @@ class PatrolTests(unittest.TestCase):
         self.assertEqual(self.life.phase,'observing')
         self.assertIn('窗口',self.life.reason)
 
+    @retired_continuous_patrol
     def test_reveal_extends_a_hidden_perch_but_covered_windows_do_not(self):
         icon=self.icon()
         self.life.start_once(self.now)
@@ -554,6 +565,7 @@ class PatrolTests(unittest.TestCase):
         self.assertEqual(self.life.until,self.now+1+12)
         self.assertIn('窗口',self.life.reason)
 
+    @retired_continuous_patrol
     def test_stepping_behind_windows_queues_a_hidden_visit(self):
         self.life.start_once(self.now)
         self.life.next_at=self.now+1000
@@ -563,6 +575,7 @@ class PatrolTests(unittest.TestCase):
             self.life.tick(self.now,.03,self.at)
         self.assertEqual(self.life.backstage_next,self.now)
 
+    @retired_continuous_patrol
     def test_screen_passage_changes_depth_only_after_full_exit_and_returns(self):
         self.life.start_once(self.now)
         passage=self.life.passage
@@ -583,6 +596,7 @@ class PatrolTests(unittest.TestCase):
                 self.assertTrue(self.pet.screen().geometry().contains(self.pet.geometry()))
                 self.now+=160
 
+    @retired_continuous_patrol
     def test_interrupted_exit_recovers_pet_without_switching_layer(self):
         self.life.start_once(self.now)
         self.life.passage.begin(self.now)
@@ -594,13 +608,13 @@ class PatrolTests(unittest.TestCase):
 
     def test_real_screen_side_support_moves_up_only_after_grasp(self):
         self.pet.move(80,200)
-        self.life.start_once(self.now)
+        self.life.demo_edge(self.now)
         edge=self.pet.state.edge_attachment
         edge.options.update(windows=False,screens=True)
         self.pet.snap_preview.surfaces=[]
         self.pet.snap_preview.surfaces_at=self.now
         with patch.object(self.pet.snap_preview,'request_surfaces'):
-            self.assertTrue(self.life.begin_edge(self.now))
+            self.assertTrue(self.life.begin_edge(self.now, demo=True))
         self.assertEqual(self.life.destination[1],200)
         self.pet.move(*self.life.destination)
         self.life.arrived(self.now+1)
@@ -622,7 +636,7 @@ class PatrolTests(unittest.TestCase):
         preview.surfaces, preview.surfaces_at = [], 0.
         self.life.demo_edge(self.now)
         self.assertTrue(self.life.demo)
-        self.assertTrue(self.life.exploring)
+        self.assertFalse(self.life.exploring)
         with patch.object(preview, 'request_surfaces'):
             self.life.tick(self.now+.06,.03,self.at)
         # No scan has reported yet: wait and retry instead of giving up.
@@ -638,7 +652,6 @@ class PatrolTests(unittest.TestCase):
     def test_window_grip_is_invalidated_when_support_moves_before_arrival(self):
         from window_edges import WindowSurface
         from dataclasses import replace
-        self.life.start_once(self.now)
         edge=self.pet.state.edge_attachment
         edge.options.update(windows=True,screens=False)
         screen=self.pet.screen()
@@ -768,6 +781,7 @@ class PatrolTests(unittest.TestCase):
         self.assertTrue(distances)
         self.assertGreater(max(distances), 400)
 
+    @retired_continuous_patrol
     def test_first_patrol_walk_prefers_an_icon_over_a_random_stroll(self):
         icon = self.icon()
         self.life.start_once(self.now)
@@ -911,6 +925,8 @@ class PatrolTests(unittest.TestCase):
             self.assertEqual(self.pet.state.action_player.action['id'],'play-climb-up')
             self.finish_action()
             destination=self.life.destination
+        if self.life.lean_intro:
+            self.finish_action()
         self.assertEqual(self.life.phase,'resting')
         self.assertEqual((self.pet.x(),self.pet.y()),destination)
         self.assertIsNotNone(self.controller.icon_sleep.target)
@@ -926,20 +942,17 @@ class PatrolTests(unittest.TestCase):
         self.assertEqual(self.pet.state.action_player.action['id'],'prone-rest')
         self.assertGreaterEqual(self.pet.state.action_player.frame(self.pet.state.action_player.started+.01),0)
 
-    def test_chain_step_waits_for_a_short_beat(self):
+    def test_chain_step_keeps_the_handover_on_the_same_tick(self):
         self.life.kind='tea'
         self.life.steps=['sit-neat']
         self.life.play('tea',self.now)
         until=self.life.until
+        self.life.tick(until-.01,.03,self.at)
+        self.assertEqual(self.pet.state.action_player.action['id'],'tea')
         self.pet.state.action_player.frame(until+.1)
         self.life.tick(until+.1,.03,self.at)
-        self.assertIsNone(self.pet.state.action_player.action)
-        self.assertIsNotNone(self.life.step_at)
-        self.assertTrue(.10 <= self.life.step_at-(until+.1) <= .22)
-        self.life.tick(self.life.step_at-.001,.03,self.at)
-        self.assertIsNone(self.pet.state.action_player.action)
-        self.life.tick(self.life.step_at+.001,.03,self.at)
         self.assertEqual(self.pet.state.action_player.action['id'],'sit-neat')
+        self.assertIsNone(self.life.step_at)
 
     def test_covered_route_never_starts_walking(self):
         with patch.object(self.life,'exposed',return_value=False), \

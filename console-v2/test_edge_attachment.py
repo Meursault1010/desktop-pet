@@ -28,6 +28,7 @@ class EdgeTests(unittest.TestCase):
         self.surface=WindowSurface(1234,999,(250,240,600,400),(0,0,1280,900),(0,0,1280,860),False,False)
         self.pet.move(460,50)
         self.edge.options['screens']=False
+        self.enterContext(patch('edge_attachment.inspect_foreground', return_value=None))
         probe=patch('edge_attachment.visible_surfaces',return_value=[self.surface]);probe.start();self.addCleanup(probe.stop)
         self.pet.snap_preview.surfaces=[self.surface];self.pet.snap_preview.surfaces_at=time.monotonic()
         probe=patch.object(self.pet.snap_preview,'request_surfaces');probe.start();self.addCleanup(probe.stop)

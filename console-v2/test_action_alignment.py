@@ -1,7 +1,9 @@
 """Per-frame alignment stabilizes artwork placement without changing poses."""
 import json
+from tempfile import TemporaryDirectory
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
@@ -92,7 +94,6 @@ class FrameAlignmentTests(unittest.TestCase):
         self.assertAlmostEqual(sum(feet)/len(feet), 126.7, delta=1.0)
 
     def test_frame_offsets_ease_between_poses_and_ignore_world_motion_clips(self):
-        from unittest.mock import patch
         action_id = next(action_id for action_id, entry in profile().items()
                          if len(entry['offsets']) > 1 and not entry.get('body_locked')
                          and entry['offsets'][0] != entry['offsets'][1])
@@ -106,42 +107,49 @@ class FrameAlignmentTests(unittest.TestCase):
         self.assertEqual(offset_for(('leap',0),('leap',1),.5),(0.,0.))
         self.assertEqual(offset_for(('lazy-roll-toward',0),('lazy-roll-toward',1),.5),(0.,0.))
 
+    def test_shipped_warp_offsets_match_current_manifest(self):
+        self.assertEqual(_data()['transitions'], build()['transitions'])
+
     def test_warp_subframes_keep_the_same_anchor_and_exact_endpoints(self):
-        payload = _data()
-        self.assertEqual(payload['transitions'], build()['transitions'])
-        motion = ASSETS.parent/'action-motion'
-        manifest = json.loads((motion/'manifest.json').read_text(encoding='utf-8'))['pairs']
-        # Locked clips bake their own registration and get no subframe tracks,
-        # so the floor only guards against the table being emptied.
-        self.assertGreater(len(payload['transitions']), 10)
-        for pair, offsets in payload['transitions'].items():
-            before, after = [(name, int(index)) for name, index in
-                             (ref.rsplit(':', 1) for ref in pair.split('>'))]
-            self.assertEqual(offsets[0], list(offset_for(before)))
-            self.assertEqual(offsets[-1], list(offset_for(after)))
-            entry = manifest[pair]
-            with Image.open(motion/entry['file']) as strip:
-                for index in range(len(offsets)):
-                    t = index/(len(offsets)-1)
-                    dx, dy = offset_for(before, after, t)
-                    self.assertAlmostEqual(dx, offsets[index][0])
-                    self.assertAlmostEqual(dy, offsets[index][1])
-                    if index not in (0, len(offsets)//2, len(offsets)-1):
-                        continue
-                    x, y = index % entry['columns']*256, index//entry['columns']*256
-                    box = strip.crop((x,y,x+256,y+256)).getchannel('A').point(
-                        lambda value:255 if value >= 32 else 0).getbbox()
-                    start, end = profile()[before[0]], profile()[after[0]]
-                    anchor_x = start['anchor_x']+(end['anchor_x']-start['anchor_x'])*t
-                    self.assertAlmostEqual((box[0]+box[2])/2+dx, anchor_x, places=2)
-                    if not start['preserve_vertical'] and not end['preserve_vertical']:
-                        floor_y = start['floor_y']+(end['floor_y']-start['floor_y'])*t
-                        self.assertAlmostEqual(box[3]+dy, floor_y, places=2)
-            i = len(offsets)//2
-            midway = (i+.5)/(len(offsets)-1)
-            dx, dy = offset_for(before, after, midway)
-            self.assertAlmostEqual(dx, (offsets[i][0]+offsets[i+1][0])/2)
-            self.assertAlmostEqual(dy, (offsets[i][1]+offsets[i+1][1])/2)
+        # Exercise an unlocked warp even when the shipped clips all use baked
+        # registration. The middle cell overshoots horizontally and lifts.
+        boxes = ((70, 40, 170, 240), (94, 50, 198, 236), (86, 41, 186, 249))
+        strip = Image.new('RGBA', (512, 512))
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            actions = root/'assets/actions'
+            poses = actions/'fixture'
+            poses.mkdir(parents=True)
+            (actions/'catalog.json').write_text(json.dumps([
+                {'id': 'fixture', 'origin': 'generated', 'frames': 2},
+            ]), encoding='utf-8')
+            for index, box in enumerate(boxes):
+                frame = Image.new('RGBA', (256, 256))
+                frame.paste((255, 255, 255, 255), box)
+                strip.paste(frame, (index % 2 * 256, index // 2 * 256))
+                if index in (0, 2):
+                    frame.save(poses/f'{index // 2 + 1:02d}.png')
+            motion = root/'assets/action-motion'
+            motion.mkdir()
+            strip.save(motion/'warp.png')
+            pair = 'fixture:0>fixture:1'
+            (motion/'manifest.json').write_text(json.dumps({'pairs': {
+                pair: {'file': 'warp.png', 'columns': 2, 'frames': 3},
+            }}), encoding='utf-8')
+            with patch.multiple('build_frame_alignment', ROOT=root, ASSETS=actions,
+                                OUTPUT=actions/'frame-alignment.json'):
+                payload = build()
+
+        before, after = ('fixture', 0), ('fixture', 1)
+        with patch('frame_alignment._data', return_value=payload):
+            self.assertEqual(offset_for(before, after, 0), offset_for(before))
+            self.assertEqual(offset_for(before, after, 1), offset_for(after))
+            for index, (left, _, right, bottom) in enumerate(boxes):
+                dx, dy = offset_for(before, after, index / 2)
+                self.assertEqual((left + right) / 2 + dx, 128)
+                self.assertEqual(bottom + dy, 249)
+            self.assertEqual(offset_for(before, after, .25), (-5., 11.))
+            self.assertEqual(offset_for(before, after, .75), (-13., 6.5))
 
 
     def test_sit_swing_warps_are_built_on_the_locked_seated_body(self):

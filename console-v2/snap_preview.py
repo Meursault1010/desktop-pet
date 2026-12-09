@@ -1,7 +1,7 @@
 """Input-transparent ghost at the exact prospective manual-drop location."""
 import random
 import time
-from PySide6.QtCore import Qt, QRectF, QTimer, QPoint, QThread, Signal
+from PySide6.QtCore import Qt, QRectF, QTimer, QPoint, QThread, Signal, Slot
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 from drop_attachment import icon_candidate
@@ -40,6 +40,7 @@ class SnapPreview(QWidget):
         self.surfaces=[]
         self.surfaces_at=0.
         self.surface_scanner=None
+        self.closed=False
         # Creating the layered top-level window costs tens of milliseconds on
         # Windows. Do it before input arrives so the first drag cannot hitch.
         self.winId()
@@ -52,23 +53,30 @@ class SnapPreview(QWidget):
         self.request_surfaces()
 
     def request_surfaces(self,force=False):
-        if ((not force and not self.pet.preferences.auto_snap) or self.surface_scanner is not None
+        if (self.closed or (not force and not self.pet.preferences.auto_snap) or self.surface_scanner is not None
                 or time.monotonic()-self.surfaces_at<=.35):
             return
         edge=self.pet.state.edge_attachment
         scanner=SurfaceScanner(edge.excluded() if edge else (), QApplication.instance())
         self.surface_scanner=scanner
         scanner.completed.connect(self.surfaces_ready)
+        scanner.finished.connect(self.surface_scan_finished)
         scanner.finished.connect(scanner.deleteLater)
         scanner.start()
 
+    @Slot(object)
     def surfaces_ready(self,surfaces):
-        self.surface_scanner=None
+        if self.closed:
+            return
         self.surfaces=surfaces
         self.surfaces_at=time.monotonic()
         if self.point is not None and self.pet.state.drag_feedback:
             self.last_probe=0.
             self.probe(self.point)
+
+    @Slot()
+    def surface_scan_finished(self):
+        self.surface_scanner=None
 
     def refresh(self):
         if self.point is not None and self.pet.state.drag_feedback:
@@ -81,6 +89,7 @@ class SnapPreview(QWidget):
         self.hide()
 
     def shutdown(self):
+        self.closed=True
         self.clear()
         if self.surface_scanner is not None:
             self.surface_scanner.wait()

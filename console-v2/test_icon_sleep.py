@@ -6,7 +6,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from PySide6.QtCore import QRect, QPoint
+from PySide6.QtCore import QCoreApplication, QEvent, QRect, QPoint
 from PySide6.QtGui import QImage, QPainter, QRegion
 from PySide6.QtWidgets import QApplication
 from main import PetApplication
@@ -76,17 +76,28 @@ class SleepInteractionTests(unittest.TestCase):
 
     def setUp(self):
         self.directory=tempfile.TemporaryDirectory(prefix='xiaoju-sleep-')
+        self.addCleanup(self.directory.cleanup)
+        self.enterContext(patch('pet_sleep.sleep_time', return_value=False))
+        self.enterContext(patch('icon_sleep.scan_desktop', return_value={
+            'icons': [], 'image': None, 'exposed': True,
+        }))
+        self.enterContext(patch('snap_preview.visible_surfaces', return_value=[]))
         self.controller=PetApplication(self.app,SettingsStore(Path(self.directory.name)/'settings.ini'),enable_tray=False,create_console=False)
         self.controller.pet.show(); self.app.processEvents(); self.controller.pet.animator.timer.stop()
         self.sleep=self.controller.icon_sleep
         self.screen=QApplication.primaryScreen()
         self.icon=dict(id='test-icon',name='测试文件夹',folder=True,rect=dict(x=400,y=300,width=50,height=50))
         self.sleep.icons=[self.icon]
-        self.scan=patch.object(self.sleep,'refresh');self.scan.start();self.addCleanup(self.scan.stop)
+        self.enterContext(patch.object(self.sleep, 'refresh'))
         self.coords=patch('icon_sleep.logical_rect',return_value=((400,300,50,50),self.screen));self.coords.start();self.addCleanup(self.coords.stop)
 
     def tearDown(self):
-        self.controller.cleanup();self.controller.pet.deleteLater();self.controller.deleteLater();self.app.processEvents();self.directory.cleanup()
+        self.controller.cleanup()
+        self.controller.pet.snap_preview.deleteLater()
+        self.controller.pet.deleteLater()
+        self.controller.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.app.processEvents()
 
     def start(self):
         self.sleep.start('test-icon')
