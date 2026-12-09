@@ -7,14 +7,13 @@ const {pipeline} = require('node:stream/promises');
 
 const MODEL_FILE = 'Qwen3.8-4B-Q4_K_M.gguf';
 
-function modelParts(root, version) {
+function modelParts(root, version, destination = path.join(root, 'resources/local-model/qwen', MODEL_FILE)) {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'release-manifest.json'), 'utf8'));
   if (!/^\d+\.\d+\.\d+$/.test(version) || manifest.version !== `v${version}` ||
       manifest.modelFile !== MODEL_FILE || !/^[a-f\d]{64}$/i.test(manifest.modelSha256 ?? '')) {
     throw new Error('应用包的本地模型清单无效。');
   }
   const names = ['part01', 'part02'].map(suffix => `yuki-model-v${version}.${suffix}`);
-  const destination = path.join(root, 'resources/local-model/qwen', MODEL_FILE);
   const find = folder => {
     const files = names.map(name => path.join(folder, name));
     return files.every(file => fs.statSync(file, {throwIfNoEntry:false})?.isFile()) ? files : null;
@@ -23,6 +22,7 @@ function modelParts(root, version) {
   async function install(files, signal) {
     if (fs.existsSync(destination)) return;
     signal.throwIfAborted();
+    await fs.promises.mkdir(path.dirname(destination), {recursive:true});
     const temp = `${destination}.${randomUUID()}.partial`;
     const hash = createHash('sha256');
     const output = fs.createWriteStream(temp, {flags:'wx'});

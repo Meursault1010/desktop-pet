@@ -13,7 +13,7 @@ function statusText(status: UpdateStatus) {
   switch (status.phase) {
     case 'checking': return '正在检查更新…';
     case 'current': return '已是最新版本';
-    case 'available': return ['发现新版本' + version, formatSize(status.size)].filter(Boolean).join(' · ');
+    case 'available': return ['发现新版本' + version, status.setupInstall ? '请下载新版 Setup 覆盖安装' : formatSize(status.size)].filter(Boolean).join(' · ');
     case 'downloading': return status.progress === 100 ? '正在准备更新…' : '正在下载更新…';
     case 'ready': return `新版${version} 已下载，安装后会重新打开 Yuki`;
     case 'installing': return '正在退出并安装更新…';
@@ -53,8 +53,9 @@ export function AppUpdateSettings() {
   const locked = busy || phase === 'checking' || phase === 'downloading' || phase === 'installing';
   const download = phase === 'available' || phase === 'downloading';
   const install = phase === 'ready' || phase === 'installing';
+  const setupUpdate = phase === 'available' && status?.setupInstall;
   const action = download ? host?.updateDownload : install ? host?.updateInstall : host?.updateCheck;
-  const actionLabel = download ? '下载更新' : install ? '重启并安装' : '检查更新';
+  const actionLabel = setupUpdate ? '打开下载页' : download ? '下载更新' : install ? '重启并安装' : '检查更新';
   const ActionIcon = download ? Download : install ? RotateCw : RefreshCw;
   const progress = status?.progress;
 
@@ -63,7 +64,8 @@ export function AppUpdateSettings() {
     setBusy(true);
     setRequestError('');
     try {
-      setStatus(await action());
+      if (setupUpdate) await host?.openExternal?.('https://github.com/Meursault1010/desktop-pet/releases/latest');
+      else setStatus(await action());
     } catch {
       setRequestError('更新操作失败，请重试。');
     } finally {

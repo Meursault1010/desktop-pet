@@ -62,11 +62,12 @@ async function assetResponse(url, signal) {
 }
 
 class Updater {
-  constructor({app, changed, log, quit, enabled}) {
+  constructor({app, changed, log, quit, enabled, setupInstall = false}) {
     this.changed = changed;
     this.log = log;
     this.quit = quit;
     this.enabled = enabled && VERSION.test(app.getVersion());
+    this.setupInstall = setupInstall;
     this.installDir = path.dirname(process.execPath);
     this.userData = app.getPath('userData');
     this.marker = path.join(this.userData, 'pending-update.json');
@@ -103,7 +104,7 @@ class Updater {
       this.set('unsupported', {message: '请从本机磁盘上完整解压的发布版检查更新。'});
       return;
     }
-    const pending = await fs.readFile(this.marker, 'utf8').then(JSON.parse).catch(() => null);
+    const pending = this.setupInstall ? null : await fs.readFile(this.marker, 'utf8').then(JSON.parse).catch(() => null);
     if (validStage(pending?.stage) && typeof pending.version === 'string' && VERSION.test(pending.version)) {
       this.set('installing', {version: pending.version});
       if (readyFile === path.join(pending.stage, 'startup-ready') && pending.version === this.state.currentVersion) {
@@ -158,7 +159,9 @@ class Updater {
       const asset = releaseAsset(await response.json(), this.state.currentVersion);
       if (this.stopped) return this.snapshot();
       this.asset = asset;
-      return asset ? this.set('available', {version: asset.version, size: asset.size}) : this.set('current');
+      if (!asset) return this.set('current');
+      if (this.setupInstall) return this.set('available', {version: asset.version, setupInstall: true});
+      return this.set('available', {version: asset.version, size: asset.size});
     } catch (error) {
       if (this.stopped) return this.snapshot();
       if (background) return this.set(previous.phase, previous);
@@ -168,7 +171,7 @@ class Updater {
   }
 
   async download() {
-    if (this.stopped || !this.asset || !['available', 'error'].includes(this.state.phase)) return this.snapshot();
+    if (this.setupInstall || this.stopped || !this.asset || !['available', 'error'].includes(this.state.phase)) return this.snapshot();
     const {version, url, size, sha256, name} = this.asset;
     this.set('downloading', {version, size, progress: 0});
     const controller = new AbortController();
@@ -218,7 +221,7 @@ class Updater {
   }
 
   async install() {
-    if (this.stopped || this.state.phase !== 'ready' || !this.downloaded) return this.snapshot();
+    if (this.setupInstall || this.stopped || this.state.phase !== 'ready' || !this.downloaded) return this.snapshot();
     const {stage, ...download} = this.downloaded;
     this.set('installing', {version: download.version});
     try {

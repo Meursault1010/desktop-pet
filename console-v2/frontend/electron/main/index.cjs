@@ -464,16 +464,19 @@ else {
     await registerResources();
     await updateDesktopShortcutIcon('frozen');
     nativeTheme.on('updated',refreshAvatarIcons);
+    const setupInstall=app.isPackaged&&fs.existsSync(path.join(path.dirname(process.execPath),'setup-install.ini'));
+    const installedModel=setupInstall?path.join(app.getPath('userData'),'models','Qwen3.8-4B-Q4_K_M.gguf'):undefined;
     updater=new Updater({
       app, log, enabled:app.isPackaged && process.platform==='win32' && process.arch==='x64' && !smoke,
+      setupInstall,
       changed:value=>send('yuki:update-status',value), quit:()=>void stopAndQuit(),
     });
     sidecar=new Sidecar(backendOptions());
     modelConfig=new ModelConfig(path.join(app.getPath('userData'),'model.json'),safeStorage);
     await modelConfig.ready;
-    localModel=new LocalModel({root:app.isPackaged?path.join(process.resourcesPath,'local-model/qwen'):path.resolve(__dirname,'../../../../local-model/qwen'),log});
+    localModel=new LocalModel({root:app.isPackaged?path.join(process.resourcesPath,'local-model/qwen'):path.resolve(__dirname,'../../../../local-model/qwen'),modelFile:installedModel,log});
     if(app.isPackaged&&!smoke&&fs.existsSync(path.join(path.dirname(process.execPath),'release-manifest.json'))){
-      try{builtinParts=require('./model-parts.cjs').modelParts(path.dirname(process.execPath),app.getVersion());}
+      try{builtinParts=require('./model-parts.cjs').modelParts(path.dirname(process.execPath),app.getVersion(),installedModel);}
       catch(error){log('读取内置模型清单：'+error.message);}
     }
     // Adopt the bundled model for the old default local connection; retain explicitly selected services.

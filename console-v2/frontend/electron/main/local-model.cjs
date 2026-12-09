@@ -8,11 +8,11 @@ const MODEL='qwen3.8-4b-distill';
 const IDLE_TIMEOUT=5*60_000;
 const START_TIMEOUT=120_000;
 class LocalModel {
-  constructor({root,log=()=>{},fetchImpl=fetch,spawnProcess=spawn,idleTimeout=IDLE_TIMEOUT}){
-    Object.assign(this,{root,log,fetch:fetchImpl,spawnProcess,idleTimeout});this.child=null;this.starting=null;this.stopped=false;
+  constructor({root,modelFile=path.join(root,'Qwen3.8-4B-Q4_K_M.gguf'),log=()=>{},fetchImpl=fetch,spawnProcess=spawn,idleTimeout=IDLE_TIMEOUT}){
+    Object.assign(this,{root,modelFile,log,fetch:fetchImpl,spawnProcess,idleTimeout});this.child=null;this.starting=null;this.stopped=false;
     this.idleUnload=false;this.activeUsers=0;this.idleTimer=null;this.stoppingChild=null;
   }
-  get available(){return fs.existsSync(path.join(this.root,'runtime/llama-server.exe'))&&fs.existsSync(path.join(this.root,'Qwen3.8-4B-Q4_K_M.gguf'));}
+  get available(){return fs.existsSync(path.join(this.root,'runtime/llama-server.exe'))&&fs.existsSync(this.modelFile);}
   async ready(){
     try{const r=await this.fetch(ENDPOINT+'/models',{signal:AbortSignal.timeout(1500),redirect:'error'});if(!r.ok)return false;const data=await r.json();return data.data?.some(x=>x.id===MODEL)===true;}catch{return false;}
   }
@@ -72,7 +72,7 @@ class LocalModel {
       await new Promise((resolve,reject)=>{const server=net.createServer();server.once('error',()=>reject(Error('本地模型端口 1236 被占用，请关闭占用该端口的程序后重试。')));server.listen(1236,'127.0.0.1',()=>server.close(resolve));});
       if(this.stopped)throw Error('本地模型已停止');
       const child=this.spawnProcess(path.join(this.root,'runtime/llama-server.exe'),[
-        '-m',path.join(this.root,'Qwen3.8-4B-Q4_K_M.gguf'),'--alias',MODEL,
+        '-m',this.modelFile,'--alias',MODEL,
         '--host','127.0.0.1','--port','1236','-c','8192','-np','1','-ngl','99','--reasoning','off'
       ],{cwd:this.root,windowsHide:true,stdio:['ignore','ignore','pipe']});
       this.child=child;this.failure=null;

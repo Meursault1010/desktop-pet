@@ -54,14 +54,25 @@ jobs:
       - name: Free build caches before archiving
         shell: pwsh
         run: |
-          Remove-Item -LiteralPath '.electron-build' -Recurse -Force
           Remove-Item -LiteralPath 'console-v2/frontend/node_modules' -Recurse -Force
           Remove-Item -LiteralPath 'console-v2/frontend/dist' -Recurse -Force
-      - name: Create three release downloads
+      - name: Create portable archive and model parts
         shell: pwsh
         env:
           YUKI_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: ./package-release-assets.ps1 -Version $env:YUKI_RELEASE_TAG
+      - name: Build Yuki Setup
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.3.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe' -OutFile $installer
+          if ((Get-AuthenticodeSignature -FilePath $installer).Status -ne 'Valid') {
+            throw 'Inno Setup signature is invalid.'
+          }
+          $compiler = Join-Path $env:RUNNER_TEMP 'InnoSetup6'
+          $process = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER',"/DIR=`"$compiler`"" -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw 'Inno Setup installation failed.' }
+          ./build-setup.ps1 -Iscc (Join-Path $compiler 'ISCC.exe') -RequireManifest
       - name: Publish release
         shell: pwsh
         env:
@@ -72,6 +83,7 @@ jobs:
           $assets = "releases/electron/release-assets-v$($version.TrimStart('v'))"
           gh release create $version @(
             "$assets/yuki-win32-x64-$version.zip",
+            "$assets/yuki-setup-x64-$version.exe",
             "$assets/yuki-model-$version.part01",
             "$assets/yuki-model-$version.part02"
           ) --verify-tag --title "Yuki $version" --notes-file RELEASE_NOTES.md
