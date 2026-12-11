@@ -3,7 +3,7 @@
 const {spawn} = require('node:child_process');
 const {createHash} = require('node:crypto');
 const fs = require('node:fs/promises');
-const {constants, createWriteStream} = require('node:fs');
+const {constants, createWriteStream, realpathSync} = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {Readable, Transform} = require('node:stream');
@@ -19,8 +19,16 @@ const MAX_ARCHIVE = 2 ** 31 - 1;
 const CHECK_INTERVAL = 12 * 60 * 60 * 1000;
 const stageRoot = path.resolve(os.tmpdir());
 const samePath = (left, right) => path.resolve(left).toLowerCase() === path.resolve(right).toLowerCase();
+function sameDirectory(left, right) {
+  if (samePath(left, right)) return true;
+  try {
+    return samePath(realpathSync.native(left), realpathSync.native(right));
+  } catch {
+    return false;
+  }
+}
 const validStage = dir => typeof dir === 'string' && path.isAbsolute(dir)
-  && STAGE.test(path.basename(dir)) && samePath(path.dirname(dir), stageRoot);
+  && STAGE.test(path.basename(dir)) && sameDirectory(path.dirname(dir), stageRoot);
 
 class UpdateError extends Error {}
 
@@ -113,9 +121,10 @@ class Updater {
     }
     const pending = await fs.readFile(this.marker, 'utf8').then(JSON.parse).catch(() => null);
     if (validStage(pending?.stage) && typeof pending.version === 'string' && VERSION.test(pending.version)
-        && (!pending.installDir || samePath(pending.installDir, this.installDir))) {
+        && (!pending.installDir || (typeof pending.installDir === 'string' && sameDirectory(pending.installDir, this.installDir)))) {
       this.set('installing', {version: pending.version});
-      if (readyFile === path.join(pending.stage, 'startup-ready') && pending.version === this.state.currentVersion) {
+      if (readyFile && path.basename(readyFile) === 'startup-ready'
+          && sameDirectory(path.dirname(readyFile), pending.stage) && pending.version === this.state.currentVersion) {
         await fs.writeFile(readyFile, String(process.pid), {flag: 'wx'});
       }
       await this.observeResult(pending);
@@ -235,14 +244,14 @@ class Updater {
   async install() {
     if (this.stopped || this.state.phase !== 'ready' || !this.downloaded) return this.snapshot();
     const {stage, ...download} = this.downloaded;
-    this.set('installing', {version: download.version});
+    this.set('installing', {version: download.version, installStep: 'verifying'});
     try {
       const plan = path.join(stage, 'plan.json');
       const helper = path.join(stage, 'apply-update.ps1');
       await fs.access(path.dirname(this.installDir), constants.W_OK);
       await fs.copyFile(path.join(__dirname, 'apply-update.ps1'), helper);
       await fs.writeFile(plan, JSON.stringify({...download, pid: process.pid, installDir: this.installDir,
-        setupInstall: this.setupInstall}));
+        setupInstall: this.setupInstall, showProgress: true}));
       await fs.writeFile(this.marker, JSON.stringify({
         stage, version: download.version, startedAt: Date.now(), installDir: this.installDir,
       }));
@@ -256,13 +265,47 @@ class Updater {
       });
       child.unref();
       this.downloaded = null;
-      setImmediate(this.quit);
+      let exited = false;
+      child.once('exit', () => { exited = true; });
+      void this.watchPreparation(stage, download.version, () => exited || child.exitCode !== null);
       return this.snapshot();
     } catch (error) {
       await fs.unlink(this.marker).catch(() => {});
       await this.removeStage(stage);
       this.downloaded = null;
       return this.fail(error, '无法启动更新程序，请重新下载后再试。', {version: download.version});
+    }
+  }
+
+  async watchPreparation(stage, version, hasExited) {
+    const stepFile = path.join(stage, 'install-progress');
+    while (!this.stopped) {
+      const progress = await fs.readFile(stepFile, 'utf8').catch(() => '');
+      if (this.stopped) return;
+      const stageResult = await fs.readFile(path.join(stage, 'result.json'), 'utf8').catch(() => '');
+      if (this.stopped) return;
+      if (stageResult) {
+        await this.observeResult({stage, version, startedAt: Date.now()});
+        return;
+      }
+      if (hasExited()) {
+        await fs.unlink(this.marker).catch(() => {});
+        this.set('error', {version, message: '更新程序提前退出，请重新检查更新。'});
+        return;
+      }
+      const match = /^(verifying|preparing|switching) (-1|\d{1,2})$/.exec(progress);
+      if (match) {
+        const installStep = match[1];
+        const percent = Number(match[2]);
+        if (this.state.installStep !== installStep || this.state.progress !== (percent < 0 ? undefined : percent)) {
+          this.set('installing', {version, installStep, progress: percent < 0 ? undefined : percent});
+        }
+        if (installStep === 'switching') {
+          this.quit();
+          return;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
     }
   }
 

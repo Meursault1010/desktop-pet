@@ -18,6 +18,19 @@ function Write-UpdateLog([string]$Message) {
     [IO.File]::AppendAllText($logPath, "$(Get-Date -Format o) $Message" + [Environment]::NewLine, $utf8)
 }
 
+function Write-InstallProgress([string]$Step, [int]$Percent = -1) {
+    if (-not $request.showProgress) { return }
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+            [IO.File]::WriteAllText($progressPath, "$Step $Percent", $utf8)
+            return
+        } catch [IO.IOException] {
+            if ($attempt -eq 4) { throw }
+            Start-Sleep -Milliseconds 25
+        }
+    }
+}
+
 function Write-Result([string]$Status, [string]$Message) {
     $result = @{ status = $Status; version = $targetVersion; message = $Message } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText("$resultPath.tmp", $result, $utf8)
@@ -117,19 +130,26 @@ function Preserve-Model([string]$OldApp, [string]$NewApp, [string]$ModelHash) {
     }
 }
 
-function Resolve-DeltaPath([string]$Root, [string]$Relative) {
+function Resolve-DeltaPath([string]$Root, [string]$Relative, [Collections.Generic.HashSet[string]]$CheckedDirectories, [switch]$NewDirectory) {
     if (-not $Relative -or $Relative.Contains('\') -or $Relative -match '\.gguf$' -or
         $Relative.Split('/')[0] -match '^(setup-install\.ini|enable-local-model|unins\d+\..+|\.yuki-update-files\.txt)$') {
         throw "Unexpected delta path: $Relative"
     }
     $absolute = $Root
-    foreach ($part in $Relative.Split('/')) {
+    $parts = $Relative.Split('/')
+    for ($index = 0; $index -lt $parts.Length; $index++) {
+        $part = $parts[$index]
         if (-not $part -or $part -match '^ |[<>:"|?*\x00-\x1F]|[. ]$|^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(\.|$)') {
             throw "Invalid Windows path in delta: $Relative"
         }
         $absolute = [IO.Path]::Combine($absolute, $part)
+        if ($NewDirectory) { continue }
+        if ($CheckedDirectories -and $index -lt $parts.Length - 1 -and $CheckedDirectories.Contains($absolute)) { continue }
         if (([IO.File]::Exists($absolute) -or [IO.Directory]::Exists($absolute)) -and (Test-ReparsePoint $absolute)) {
             throw "Linked delta path: $Relative"
+        }
+        if ($null -ne $CheckedDirectories -and $index -lt $parts.Length - 1 -and [IO.Directory]::Exists($absolute)) {
+            $null = $CheckedDirectories.Add($absolute)
         }
     }
     return $absolute
@@ -254,9 +274,18 @@ function Expand-AppDelta([string]$ArchivePath, [string]$ExpectedHash, [string]$I
             $added = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             $null = $entries.Remove('delta.json')
             $expanded = 0L
+            $processed = 0
+            $lastPercent = -1
+            $baseDirectories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             foreach ($item in $manifest.files) {
+                $percent = [int][Math]::Floor(100 * $processed / $manifest.files.Count)
+                if ($percent -ne $lastPercent) {
+                    Write-InstallProgress 'verifying' $percent
+                    $lastPercent = $percent
+                }
+                $processed++
                 $relative = [string]$item.path
-                $to = Resolve-DeltaPath $Destination $relative
+                $to = Resolve-DeltaPath $Destination $relative -NewDirectory
                 if (-not $paths.Add($relative) -or $item.size -isnot [ValueType] -or $item.size -lt 0 -or
                     $item.payload -isnot [bool] -or $item.added -isnot [bool] -or ($item.added -and -not $item.payload) -or
                     $item.sha256 -cnotmatch '^[a-f0-9]{64}$') { throw "Invalid delta file: $relative" }
@@ -270,7 +299,7 @@ function Expand-AppDelta([string]$ArchivePath, [string]$ExpectedHash, [string]$I
                     if ($SetupInstall -and $relative -ceq 'install-yuki.ps1') { continue }
                     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to)) | Out-Null
                     if ($null -ne $item.blocks) {
-                        Restore-UpdateExecutable $entry $item (Resolve-DeltaPath $Install $relative) $to
+                        Restore-UpdateExecutable $entry $item (Resolve-DeltaPath $Install $relative $baseDirectories) $to
                     } else {
                         if ($entry.Length -ne $item.size) { throw "Invalid delta payload size: $relative" }
                         [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $to)
@@ -281,7 +310,7 @@ function Expand-AppDelta([string]$ArchivePath, [string]$ExpectedHash, [string]$I
                     if ($item.added) { $null = $added.Add($relative) }
                 } else {
                     if ($SetupInstall -and $relative -ceq 'install-yuki.ps1') { continue }
-                    $from = Resolve-DeltaPath $Install $relative
+                    $from = Resolve-DeltaPath $Install $relative $baseDirectories
                     if (-not [IO.File]::Exists($from) -or [IO.FileInfo]::new($from).Length -ne $item.size -or
                         -not [YukiUpdateFiles]::HasHash($from, $item.sha256)) {
                         throw [System.IO.InvalidDataException]::new("Base file is missing or modified: $relative")
@@ -291,7 +320,7 @@ function Expand-AppDelta([string]$ArchivePath, [string]$ExpectedHash, [string]$I
             }
             if ($entries.Count) { throw 'Unexpected files in the delta archive.' }
             foreach ($relative in $manifest.remove) {
-                $null = Resolve-DeltaPath $Destination $relative
+                $null = Resolve-DeltaPath $Destination $relative -NewDirectory
                 if (-not $discard.Add($relative)) { throw "Conflicting deleted path: $relative" }
             }
             $null = $discard.Add($modelRelativePath.Replace('\', '/'))
@@ -440,6 +469,7 @@ Set-Location -LiteralPath $stage
 $resultPath = Join-Path $stage 'result.json'
 $logPath = Join-Path $stage 'update.log'
 $readyPath = Join-Path $stage 'startup-ready'
+$progressPath = Join-Path $stage 'install-progress'
 $targetVersion = $null
 $oldProcess = $null
 $newProcess = $null
@@ -496,6 +526,7 @@ try {
     }
     [IO.Directory]::CreateDirectory($workDirectory) | Out-Null
     Write-UpdateLog "Preparing Yuki $targetVersion in $workDirectory"
+    Write-InstallProgress 'verifying'
     $failureMessage = '更新包校验或解压失败。请检查磁盘空间后重试。'
     if ($request.baseVersion) {
         if ($request.baseVersion -cne $currentApp.version -or
@@ -508,7 +539,7 @@ try {
         } catch [System.IO.InvalidDataException] {
             $failureStatus = 'base-mismatch'
             $failureMessage = if ($request.setupInstall) {
-                '现有程序文件与增量包不匹配。请重新检查更新并按发布页说明升级。'
+                '现有程序文件与增量包不匹配。请重新检查更新，再下载 Setup 并选择升级。'
             } else { '现有程序文件与增量包不匹配。重新检查更新可改用完整包。' }
             throw
         }
@@ -523,12 +554,14 @@ try {
         throw 'The update ZIP unexpectedly includes model weights.'
     }
     $failureMessage = '无法沿用已安装的本地模型。请按新版发布说明手动升级。'
+    Write-InstallProgress 'preparing'
     Preserve-Model $installDir $candidate $newManifest.modelSha256
 
     $failureMessage = '无法写入 Yuki 的安装目录。请检查目录权限后重试。'
     Grant-SandboxRead $candidate
 
     $failureMessage = 'Yuki 未完全退出。请关闭 Yuki 后重试。'
+    Write-InstallProgress 'switching'
     if (-not (Wait-ForExit $oldProcess 60000)) { throw 'The running Yuki did not exit.' }
     $failureMessage = '无法替换程序文件。请关闭占用程序目录的窗口后重试。'
     Write-UpdateLog 'Switching app directories.'

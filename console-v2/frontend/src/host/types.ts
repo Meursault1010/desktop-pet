@@ -39,6 +39,7 @@ export type UpdateStatus = {
   size?: number;
   manual?: boolean;
   incremental?: boolean;
+  installStep?: 'verifying' | 'preparing' | 'switching';
   message?: string;
 };
 export type GithubStarStatus =

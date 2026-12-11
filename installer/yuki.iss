@@ -59,7 +59,7 @@ Source: "{#CandidateDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdi
 Source: "{#Artwork}\setup-install.ini"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ManifestPath}"; DestName: "release-manifest.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{tmp}\yuki-local-model.gguf"; DestName: "Qwen3.8-4B-Q4_K_M.gguf"; DestDir: "{userappdata}\yuki\models"; Flags: external uninsneveruninstall ignoreversion; ExternalSize: {#ModelSize}; Tasks: localmodel; Check: ModelWasDownloaded
-Source: "{#Artwork}\enable-local-model"; DestDir: "{app}"; Flags: ignoreversion; Tasks: localmodel
+Source: "{#Artwork}\enable-local-model"; DestDir: "{app}"; Flags: ignoreversion; Tasks: localmodel; Check: IsFreshInstall
 
 [Icons]
 Name: "{userprograms}\{#ShortcutName}"; Filename: "{app}\yuki.exe"; WorkingDir: "{app}"; IconFilename: "{app}\{#FrozenIcon}"
@@ -78,6 +78,9 @@ var
   PurgeProfile: Boolean;
   DownloadPage: TDownloadWizardPage;
   DownloadedModel: Boolean;
+  UpgradePage: TInputOptionWizardPage;
+  ExistingUninstaller, ExistingDirectory: String;
+  UpgradeRequested: Boolean;
 
 function GetFileAttributes(FileName: String): LongWord;
   external 'GetFileAttributesW@kernel32.dll stdcall';
@@ -114,30 +117,59 @@ end;
 
 function InitializeSetup: Boolean;
 var
-  Executable, Directory: String;
-  Code, Index: Integer;
+  Index: Integer;
 begin
   Result := True;
   for Index := 1 to ParamCount do
-    if CompareText(ParamStr(Index), '/UPDATE') = 0 then exit;
-  if RegisteredUninstaller(Executable, Directory) then begin
-    Result := False;
-    if WizardSilent then exit;
-    Log('Opening the registered Yuki uninstaller.');
-    if not Exec(Executable, '', ExpandConstant('{win}'), SW_SHOWNORMAL, ewNoWait, Code) then
-      MsgBox('无法打开 Yuki 卸载向导。请从 Windows「已安装的应用」重试。', mbError, MB_OK);
-  end;
+    if CompareText(ParamStr(Index), '/UPDATE') = 0 then UpgradeRequested := True;
+  if RegisteredUninstaller(ExistingUninstaller, ExistingDirectory) then begin
+    Result := UpgradeRequested or not WizardSilent;
+  end else ExistingDirectory := '';
 end;
 
 procedure InitializeWizard;
 begin
+  if (ExistingDirectory <> '') and not UpgradeRequested then begin
+    UpgradePage := CreateInputOptionPage(wpWelcome, '已找到 Yuki', '请选择要进行的操作',
+      '当前安装位于 ' + ExistingDirectory, True, False);
+    UpgradePage.Add('升级并保留聊天、设置和本地模型');
+    UpgradePage.Add('打开卸载向导');
+    UpgradePage.SelectedValueIndex := 0;
+  end;
+  if ExistingDirectory <> '' then WizardForm.DirEdit.Text := ExistingDirectory;
   DownloadPage := CreateDownloadPage('准备本地聊天模型', '下载完成后会核对文件，再继续安装。', nil);
   DownloadPage.ShowBaseNameInsteadOfUrl := True;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (ExistingDirectory <> '') and ((PageID = wpSelectDir) or (PageID = wpSelectTasks));
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Code: Integer;
+begin
+  Result := True;
+  if UpgradePage = nil then exit;
+  if (CurPageID = UpgradePage.ID) and (UpgradePage.SelectedValueIndex = 1) then begin
+    Result := False;
+    if Exec(ExistingUninstaller, '', ExpandConstant('{win}'), SW_SHOWNORMAL, ewNoWait, Code) then begin
+      WizardForm.OnCloseQuery := nil;
+      WizardForm.Close;
+    end else
+      MsgBox('无法打开 Yuki 卸载向导。请从 Windows「已安装的应用」重试。', mbError, MB_OK);
+  end;
 end;
 
 function ModelWasDownloaded: Boolean;
 begin
   Result := DownloadedModel;
+end;
+
+function IsFreshInstall: Boolean;
+begin
+  Result := ExistingDirectory = '';
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -146,6 +178,11 @@ var
   TemporaryFree, TemporarySize, ProfileFree, ProfileSize: Int64;
 begin
   Result := '';
+  if ExistingDirectory <> '' then begin
+    if CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')), ExistingDirectory) <> 0 then
+      Result := '请在现有的 Yuki 安装目录中升级。';
+    exit;
+  end;
   if not WizardIsTaskSelected('localmodel') then exit;
   Profile := ExpandConstant('{userappdata}');
   ExistingModel := AddBackslash(Profile) + 'yuki\models\Qwen3.8-4B-Q4_K_M.gguf';

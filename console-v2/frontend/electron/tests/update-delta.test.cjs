@@ -2,7 +2,35 @@
 
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
-const {releaseAsset} = require('../main/updater.cjs');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const {Updater, releaseAsset} = require('../main/updater.cjs');
+
+test('update preparation reports progress before requesting a restart', {timeout: 5000}, async () => {
+  const stage = await fs.mkdtemp(path.join(os.tmpdir(), 'yuki-update-'));
+  try {
+    const step = path.join(stage, 'install-progress');
+    await fs.writeFile(step, 'verifying 40');
+    const states = [];
+    let restart = false;
+    const updater = new Updater({
+      app: {getVersion: () => '1.1.9', getPath: () => stage},
+      changed: status => {
+        states.push(status);
+        if (status.installStep === 'verifying') void fs.writeFile(step, 'switching -1');
+      },
+      quit: () => { restart = true; },
+      enabled: true,
+    });
+    await updater.watchPreparation(stage, '1.1.10', () => false);
+    assert.deepEqual(states.map(({installStep, progress}) => [installStep, progress]),
+      [['verifying', 40], ['switching', undefined]]);
+    assert.equal(restart, true);
+  } finally {
+    await fs.rm(stage, {recursive: true, force: true});
+  }
+});
 
 const tag = 'v1.1.10';
 const full = 'yuki-win32-x64-v1.1.10.zip';
