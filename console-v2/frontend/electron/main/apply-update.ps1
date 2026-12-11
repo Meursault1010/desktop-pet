@@ -117,6 +117,229 @@ function Preserve-Model([string]$OldApp, [string]$NewApp, [string]$ModelHash) {
     }
 }
 
+function Resolve-DeltaPath([string]$Root, [string]$Relative) {
+    if (-not $Relative -or $Relative.Contains('\') -or $Relative -match '\.gguf$' -or
+        $Relative.Split('/')[0] -match '^(setup-install\.ini|enable-local-model|unins\d+\..+|\.yuki-update-files\.txt)$') {
+        throw "Unexpected delta path: $Relative"
+    }
+    $absolute = $Root
+    foreach ($part in $Relative.Split('/')) {
+        if (-not $part -or $part -match '^ |[<>:"|?*\x00-\x1F]|[. ]$|^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(\.|$)') {
+            throw "Invalid Windows path in delta: $Relative"
+        }
+        $absolute = [IO.Path]::Combine($absolute, $part)
+        if (([IO.File]::Exists($absolute) -or [IO.Directory]::Exists($absolute)) -and (Test-ReparsePoint $absolute)) {
+            throw "Linked delta path: $Relative"
+        }
+    }
+    return $absolute
+}
+
+function Copy-OrLinkUpdateFile([string]$From, [string]$To) {
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($To)) | Out-Null
+    if (-not [YukiUpdateFiles]::CreateHardLink($To, $From, [IntPtr]::Zero)) {
+        [IO.File]::Copy($From, $To)
+    }
+}
+
+function Initialize-DeltaFileOperations {
+    if ('YukiUpdateFiles' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+
+public static class YukiUpdateFiles {
+    [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CreateHardLink(string target, string source, IntPtr attributes);
+
+    public static bool HasHash(string path, string expected) {
+        using (var file = File.OpenRead(path))
+        using (var sha = SHA256.Create()) {
+            return String.Equals(BitConverter.ToString(sha.ComputeHash(file)).Replace("-", ""),
+                expected, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+}
+'@
+}
+
+function Grant-SandboxRead([string]$Directory) {
+    $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+    & $icacls $Directory /grant '*S-1-15-2-1:(OI)(CI)(RX)' /T /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Unable to grant Electron sandbox read access (icacls $LASTEXITCODE)." }
+}
+
+function Read-UpdateBlock([IO.Stream]$Stream, [byte[]]$Buffer, [int]$Length) {
+    $offset = 0
+    while ($offset -lt $Length) {
+        $read = $Stream.Read($Buffer, $offset, $Length - $offset)
+        if (-not $read) { throw 'Truncated update block.' }
+        $offset += $read
+    }
+}
+
+function Restore-UpdateExecutable($Entry, $Item, [string]$From, [string]$To) {
+    if ($Item.path -cne 'yuki.exe' -or $Item.added -or $Item.baseSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $Item.blocks -isnot [array] -or -not $Item.blocks.Count) {
+        throw 'Invalid executable update blocks.'
+    }
+    if (-not [IO.File]::Exists($From)) { throw [IO.InvalidDataException]::new('Base executable is missing.') }
+    $original = [IO.File]::Open($From, 'Open', 'Read', 'Read')
+    try {
+        if ($original.Length -ne $Item.size -or (Get-FileHash -InputStream $original -Algorithm SHA256).Hash -ne $Item.baseSha256) {
+            throw [IO.InvalidDataException]::new('Base executable was modified.')
+        }
+        $blocks = [Collections.Generic.HashSet[int]]::new()
+        $blockSize = 1MB
+        $payloadSize = 0L
+        $lastBlock = -1
+        foreach ($block in $Item.blocks) {
+            if (($block -isnot [int] -and $block -isnot [long]) -or $block -lt 0 -or
+                $block -le $lastBlock -or $block -ge [Math]::Ceiling($Item.size / $blockSize) -or -not $blocks.Add($block)) {
+                throw 'Invalid executable block index.'
+            }
+            $lastBlock = $block
+            $payloadSize += [Math]::Min($blockSize, $Item.size - ([long]$block * $blockSize))
+        }
+        if ($Entry.Length -ne $payloadSize) { throw 'Unexpected executable patch length.' }
+        $original.Position = 0
+        $patch = $Entry.Open()
+        try {
+            $output = [IO.File]::Open($To, 'CreateNew', 'Write', 'None')
+            try {
+                $buffer = [byte[]]::new($blockSize)
+                for ($index = 0; $output.Position -lt $Item.size; $index++) {
+                    $length = [int][Math]::Min($blockSize, $Item.size - $output.Position)
+                    if ($blocks.Contains($index)) {
+                        Read-UpdateBlock $patch $buffer $length
+                        $original.Position += $length
+                    } else { Read-UpdateBlock $original $buffer $length }
+                    $output.Write($buffer, 0, $length)
+                }
+            } finally { $output.Dispose() }
+        } finally { $patch.Dispose() }
+    } finally { $original.Dispose() }
+}
+
+function Expand-AppDelta([string]$ArchivePath, [string]$ExpectedHash, [string]$Install, [string]$Destination,
+    [string]$BaseVersion, [string]$TargetVersion, [bool]$SetupInstall) {
+    Initialize-DeltaFileOperations
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $file = [IO.File]::Open($ArchivePath, 'Open', 'Read', 'Read')
+    try {
+        if ((Get-FileHash -InputStream $file -Algorithm SHA256).Hash -ne $ExpectedHash) { throw 'Invalid delta SHA-256.' }
+        $file.Position = 0
+        $zip = [IO.Compression.ZipArchive]::new($file, 'Read', $true)
+        try {
+            $entries = [Collections.Generic.Dictionary[string,IO.Compression.ZipArchiveEntry]]::new([StringComparer]::Ordinal)
+            foreach ($entry in $zip.Entries) {
+                if (($entry.ExternalAttributes -band 0x400) -or (($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000) {
+                    throw 'Links are not supported in update packages.'
+                }
+                $entries.Add($entry.FullName, $entry)
+            }
+            $index = $entries['delta.json']
+            if ($index.Length -gt 8MB) { throw 'Delta manifest is too large.' }
+            $reader = [IO.StreamReader]::new($index.Open(), $utf8)
+            try { $manifest = ConvertFrom-Json -InputObject $reader.ReadToEnd() } finally { $reader.Dispose() }
+            if ($manifest.schema -ne 1 -or $manifest.base -cne $BaseVersion -or $manifest.target -cne $TargetVersion) {
+                throw 'Delta version mismatch.'
+            }
+            $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $discard = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $added = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $null = $entries.Remove('delta.json')
+            $expanded = 0L
+            foreach ($item in $manifest.files) {
+                $relative = [string]$item.path
+                $to = Resolve-DeltaPath $Destination $relative
+                if (-not $paths.Add($relative) -or $item.size -isnot [ValueType] -or $item.size -lt 0 -or
+                    $item.payload -isnot [bool] -or $item.added -isnot [bool] -or ($item.added -and -not $item.payload) -or
+                    $item.sha256 -cnotmatch '^[a-f0-9]{64}$') { throw "Invalid delta file: $relative" }
+                $expanded += [long]$item.size
+                if ($expanded -gt 3GB) { throw 'Expanded update is too large.' }
+                $null = $discard.Add($relative)
+                if ($item.payload) {
+                    $key = "files/$relative"
+                    $entry = $entries[$key]
+                    $null = $entries.Remove($key)
+                    if ($SetupInstall -and $relative -ceq 'install-yuki.ps1') { continue }
+                    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to)) | Out-Null
+                    if ($null -ne $item.blocks) {
+                        Restore-UpdateExecutable $entry $item (Resolve-DeltaPath $Install $relative) $to
+                    } else {
+                        if ($entry.Length -ne $item.size) { throw "Invalid delta payload size: $relative" }
+                        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $to)
+                    }
+                    if (-not [YukiUpdateFiles]::HasHash($to, $item.sha256)) {
+                        throw "Invalid delta payload digest: $relative"
+                    }
+                    if ($item.added) { $null = $added.Add($relative) }
+                } else {
+                    if ($SetupInstall -and $relative -ceq 'install-yuki.ps1') { continue }
+                    $from = Resolve-DeltaPath $Install $relative
+                    if (-not [IO.File]::Exists($from) -or [IO.FileInfo]::new($from).Length -ne $item.size -or
+                        -not [YukiUpdateFiles]::HasHash($from, $item.sha256)) {
+                        throw [System.IO.InvalidDataException]::new("Base file is missing or modified: $relative")
+                    }
+                    Copy-OrLinkUpdateFile $from $to
+                }
+            }
+            if ($entries.Count) { throw 'Unexpected files in the delta archive.' }
+            foreach ($relative in $manifest.remove) {
+                $null = Resolve-DeltaPath $Destination $relative
+                if (-not $discard.Add($relative)) { throw "Conflicting deleted path: $relative" }
+            }
+            $null = $discard.Add($modelRelativePath.Replace('\', '/'))
+            Copy-LocalUpdateFiles $Install $Destination $Install $discard
+            if ($SetupInstall) { Write-SetupUpdateFiles $Install $Destination $paths $added }
+        } finally { $zip.Dispose() }
+    } finally { $file.Dispose() }
+}
+
+function Copy-LocalUpdateFiles([string]$Directory, [string]$Destination, [string]$Root,
+    [Collections.Generic.HashSet[string]]$Discard) {
+    foreach ($entry in [IO.DirectoryInfo]::new($Directory).EnumerateFileSystemInfos()) {
+        $relative = $entry.FullName.Substring($Root.Length + 1).Replace('\', '/')
+        if ($Discard.Contains($relative) -or $relative -eq '.yuki-update-files.txt') { continue }
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked local file: $relative" }
+        if ($entry -is [IO.DirectoryInfo]) {
+            [IO.Directory]::CreateDirectory((Join-Path $Destination $relative)) | Out-Null
+            Copy-LocalUpdateFiles $entry.FullName $Destination $Root $Discard
+        } else {
+            [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName((Join-Path $Destination $relative))) | Out-Null
+            [IO.File]::Copy($entry.FullName, (Join-Path $Destination $relative))
+        }
+    }
+}
+
+function Write-SetupUpdateFiles([string]$Install, [string]$Destination,
+    [Collections.Generic.HashSet[string]]$Current, [Collections.Generic.HashSet[string]]$Added) {
+    if (-not [IO.File]::Exists((Join-Path $Destination 'setup-install.ini'))) { throw 'Missing Setup marker.' }
+    $existing = Join-Path $Install '.yuki-update-files.txt'
+    if ([IO.File]::Exists($existing)) {
+        if ((Test-ReparsePoint $existing) -or [IO.FileInfo]::new($existing).Length -gt 8MB) { throw 'Invalid Setup update list.' }
+        foreach ($relative in [IO.File]::ReadAllLines($existing)) {
+            if ($Current.Contains($relative) -and $relative -cne 'install-yuki.ps1') { $null = $Added.Add($relative) }
+        }
+    }
+    # A UTF-8 BOM lets Inno Setup read names across Windows locales.
+    [IO.File]::WriteAllLines((Join-Path $Destination '.yuki-update-files.txt'), [string[]]@($Added), [Text.UTF8Encoding]::new($true))
+}
+
+function Set-SetupDisplayVersion([string]$Install, [string]$Version) {
+    # This is the AppId declared in installer/yuki.iss.
+    $registryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{0C2748F9-59A4-49FA-ADC3-B442D6AC6937}_is1'
+    $record = Get-ItemProperty -LiteralPath $registryPath -ErrorAction SilentlyContinue
+    if ($record.InstallLocation -and $record.InstallLocation.TrimEnd('\').Equals($Install, $comparison)) {
+        Set-ItemProperty -LiteralPath $registryPath -Name DisplayVersion -Value $Version
+    }
+}
+
 function Start-Yuki([string]$Directory, [string]$ReadyFile = '') {
     $previousReadyFile = $env:YUKI_UPDATE_READY_FILE
     try {
@@ -226,6 +449,7 @@ $replacementMoved = $false
 $archiveValidated = $false
 $workDirectory = $null
 $failureMessage = '更新准备失败，文件已保留。'
+$failureStatus = 'error'
 
 try {
     $request = Read-Json $planPath
@@ -273,7 +497,25 @@ try {
     [IO.Directory]::CreateDirectory($workDirectory) | Out-Null
     Write-UpdateLog "Preparing Yuki $targetVersion in $workDirectory"
     $failureMessage = '更新包校验或解压失败。请检查磁盘空间后重试。'
-    Expand-AppArchive $archive $sha256 $workDirectory
+    if ($request.baseVersion) {
+        if ($request.baseVersion -cne $currentApp.version -or
+            [bool]$request.setupInstall -ne [IO.File]::Exists((Join-Path $installDir 'setup-install.ini'))) {
+            throw 'Delta plan does not match the installed app.'
+        }
+        [IO.Directory]::CreateDirectory($candidate) | Out-Null
+        try {
+            Expand-AppDelta $archive $sha256 $installDir $candidate $currentApp.version $targetVersion ([bool]$request.setupInstall)
+        } catch [System.IO.InvalidDataException] {
+            $failureStatus = 'base-mismatch'
+            $failureMessage = if ($request.setupInstall) {
+                '现有程序文件与增量包不匹配。请重新检查更新并按发布页说明升级。'
+            } else { '现有程序文件与增量包不匹配。重新检查更新可改用完整包。' }
+            throw
+        }
+    } else {
+        if ([IO.File]::Exists((Join-Path $installDir 'setup-install.ini'))) { throw 'Setup requires a delta package.' }
+        Expand-AppArchive $archive $sha256 $workDirectory
+    }
     $newApp = Read-AppPackage $candidate
     if ($newApp.version -cne $targetVersion) { throw 'Version in the archive does not match the update plan.' }
     $newManifest = Read-ReleaseManifest $candidate $targetVersion
@@ -284,9 +526,7 @@ try {
     Preserve-Model $installDir $candidate $newManifest.modelSha256
 
     $failureMessage = '无法写入 Yuki 的安装目录。请检查目录权限后重试。'
-    $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
-    & $icacls $candidate /grant '*S-1-15-2-1:(OI)(CI)(RX)' /T /Q | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Unable to grant Electron sandbox read access (icacls $LASTEXITCODE)." }
+    Grant-SandboxRead $candidate
 
     $failureMessage = 'Yuki 未完全退出。请关闭 Yuki 后重试。'
     if (-not (Wait-ForExit $oldProcess 60000)) { throw 'The running Yuki did not exit.' }
@@ -301,9 +541,19 @@ try {
     Wait-ForStartup $newProcess $readyPath
     # Startup is the commit point. Reporting or cleanup failures cannot undo it.
     try { Write-UpdateLog "Updated to $targetVersion. Previous files: $oldDirectory" } catch {}
-    try { Complete-RollbackBackup $installDir $oldDirectory } catch { try { Write-UpdateLog $_.ToString() } catch {} }
-    try { Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue } catch {}
+    try {
+        if ($request.setupInstall) {
+            Set-SetupDisplayVersion $installDir $targetVersion
+            # Setup's uninstaller owns only the active app directory.
+            if ((Split-Path -Parent $oldDirectory).Equals($parent, $comparison) -and
+                (Split-Path -Leaf $oldDirectory) -cmatch '^\.yuki-previous-[a-f0-9]{12}$' -and
+                -not (Test-ReparsePoint $oldDirectory)) {
+                Remove-Item -LiteralPath $oldDirectory -Recurse -ErrorAction Stop
+            }
+        } else { Complete-RollbackBackup $installDir $oldDirectory }
+    } catch { try { Write-UpdateLog $_.ToString() } catch {} }
     try { Write-Result 'success' '' } catch { try { Write-UpdateLog $_.ToString() } catch {} }
+    try { Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue } catch {}
 } catch {
     $details = $_.ToString()
     try { Write-UpdateLog $details } catch {}
@@ -325,7 +575,7 @@ try {
     if ($archiveValidated) {
         try { Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue } catch {}
     }
-    try { Write-Result 'error' $failureMessage } catch {}
+    try { Write-Result $failureStatus $failureMessage } catch {}
     if ($restartOld -and (Wait-ForExit $oldProcess 30000)) {
         try { Start-Yuki $installDir | Out-Null } catch { try { Write-UpdateLog $_.ToString() } catch {} }
     }

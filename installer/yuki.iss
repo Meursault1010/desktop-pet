@@ -224,6 +224,45 @@ begin
   UninstallProgressForm.PageDescriptionLabel.Caption := '正在移除 Yuki 和它创建的快捷方式。';
 end;
 
+procedure RemoveUpdateFiles(const Root: String);
+var
+  ListPath, Relative, Part, Parent, Target: String;
+  Lines: TArrayOfString;
+  Index, Slash: Integer;
+  Valid: Boolean;
+begin
+  ListPath := AddBackslash(Root) + '.yuki-update-files.txt';
+  if IsLinkOrUnreadable(Root) or IsLinkOrUnreadable(ListPath) then exit;
+  if not LoadStringsFromFile(ListPath, Lines) then exit;
+  for Index := 0 to GetArrayLength(Lines) - 1 do begin
+    Relative := Lines[Index];
+    Valid := (Relative <> '') and (Pos('\', Relative) = 0) and (Pos(':', Relative) = 0) and
+      (Pos('*', Relative) = 0) and (Pos('?', Relative) = 0);
+    Parent := Root;
+    while Valid do begin
+      Slash := Pos('/', Relative);
+      if Slash = 0 then Part := Relative else Part := Copy(Relative, 1, Slash - 1);
+      Valid := (Length(Part) > 0) and (Trim(Part) = Part);
+      if not Valid then break;
+      Valid := Part[Length(Part)] <> '.';
+      if not Valid then break;
+      Target := AddBackslash(Parent) + Part;
+      if IsLinkOrUnreadable(Target) then break;
+      if Slash = 0 then begin
+        if FileExists(Target) then
+          if DeleteFile(Target) then begin
+            while (CompareText(Parent, Root) <> 0) and RemoveDir(Parent) do
+              Parent := ExtractFileDir(Parent);
+          end;
+        break;
+      end;
+      Parent := Target;
+      Relative := Copy(Relative, Slash + 1, Length(Relative));
+    end;
+  end;
+  DeleteFile(ListPath);
+end;
+
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
   ProfileRoot, LegacyParent, LegacyRoot: String;
@@ -236,6 +275,7 @@ begin
         '也要删除这台电脑上的 Yuki 聊天、待办、设置和已导入的本地模型吗？' + #13#10 + #13#10 +
         '选择「否」会保留这些资料，方便以后重新安装。选择「是」后无法恢复。',
         mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+    RemoveUpdateFiles(ExpandConstant('{app}'));
   end;
   if (Step = usPostUninstall) and PurgeProfile then begin
     ProfileRoot := ExpandConstant('{userappdata}\yuki');

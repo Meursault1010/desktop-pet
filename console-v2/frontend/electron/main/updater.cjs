@@ -24,7 +24,7 @@ const validStage = dir => typeof dir === 'string' && path.isAbsolute(dir)
 
 class UpdateError extends Error {}
 
-function releaseAsset(release, current) {
+function releaseAsset(release, current, setupInstall = false, fullOnly = false) {
   if (!release || release.draft || release.prerelease || typeof release.tag_name !== 'string'
       || !release.tag_name.startsWith('v')) throw new UpdateError('暂时无法读取正式版本信息。');
   const version = release.tag_name.slice(1);
@@ -33,15 +33,22 @@ function releaseAsset(release, current) {
   const next = version.split('.').map(Number);
   const firstDifference = next.findIndex((part, i) => part !== parts[i]);
   if (firstDifference === -1 || next[firstDifference] < parts[firstDifference]) return null;
-  const name = `yuki-win32-x64-v${version}.zip`;
-  const url = `https://github.com/${REPOSITORY}/releases/download/v${version}/${name}`;
-  const asset = release.assets?.find(item => item.name === name);
-  const sha256 = SHA256.exec(asset?.digest || '')?.[1].toLowerCase();
-  if (asset?.state !== 'uploaded' || asset.browser_download_url !== url || !sha256
-      || !Number.isSafeInteger(asset.size) || asset.size < 1 || asset.size > MAX_ARCHIVE) {
+  const assetByName = name => {
+    const url = `https://github.com/${REPOSITORY}/releases/download/v${version}/${name}`;
+    const asset = release.assets?.find(item => item.name === name);
+    const sha256 = SHA256.exec(asset?.digest || '')?.[1].toLowerCase();
+    if (asset?.state !== 'uploaded' || asset.browser_download_url !== url || !sha256
+        || !Number.isSafeInteger(asset.size) || asset.size < 1 || asset.size > MAX_ARCHIVE) return null;
+    return {version, name, url, sha256, size: asset.size};
+  };
+  const full = assetByName(`yuki-win32-x64-v${version}.zip`);
+  const delta = !fullOnly && assetByName(`yuki-update-x64-v${current}-to-v${version}.zip`);
+  if (delta && (!full || delta.size < full.size)) return {...delta, baseVersion: current};
+  if (setupInstall && assetByName(`yuki-setup-x64-v${version}.exe`)) return {version, manual: true};
+  if (setupInstall || !full) {
     throw new UpdateError('新版暂不支持应用内安装，请前往 GitHub 发布页下载。');
   }
-  return {version, name, url, sha256, size: asset.size};
+  return full;
 }
 
 async function assetResponse(url, signal) {
@@ -104,8 +111,9 @@ class Updater {
       this.set('unsupported', {message: '请从本机磁盘上完整解压的发布版检查更新。'});
       return;
     }
-    const pending = this.setupInstall ? null : await fs.readFile(this.marker, 'utf8').then(JSON.parse).catch(() => null);
-    if (validStage(pending?.stage) && typeof pending.version === 'string' && VERSION.test(pending.version)) {
+    const pending = await fs.readFile(this.marker, 'utf8').then(JSON.parse).catch(() => null);
+    if (validStage(pending?.stage) && typeof pending.version === 'string' && VERSION.test(pending.version)
+        && (!pending.installDir || samePath(pending.installDir, this.installDir))) {
       this.set('installing', {version: pending.version});
       if (readyFile === path.join(pending.stage, 'startup-ready') && pending.version === this.state.currentVersion) {
         await fs.writeFile(readyFile, String(process.pid), {flag: 'wx'});
@@ -139,6 +147,7 @@ class Updater {
       await this.removeStage(pending.stage);
       this.set('current');
     } else {
+      if (result.status === 'base-mismatch') this.failedDeltaVersion = pending.version;
       this.set('error', {message: String(result.message || '安装未完成，请重新检查更新。').slice(0, 250)});
     }
   }
@@ -157,18 +166,13 @@ class Updater {
       });
       if (!response.ok) throw new Error(`GitHub HTTP ${response.status}`);
       const release = await response.json();
-      const asset = releaseAsset(release, this.state.currentVersion);
+      const asset = releaseAsset(release, this.state.currentVersion, this.setupInstall,
+        release.tag_name === `v${this.failedDeltaVersion}`);
       if (this.stopped) return this.snapshot();
       this.asset = asset;
       if (!asset) return this.set('current');
-      if (this.setupInstall) {
-        const setupName = `yuki-setup-x64-v${asset.version}.exe`;
-        if (!release.assets?.some(item => item.name === setupName && item.state === 'uploaded')) {
-          throw new UpdateError('新版安装包暂不可用，请稍后再试。');
-        }
-        return this.set('available', {version: asset.version, setupInstall: true});
-      }
-      return this.set('available', {version: asset.version, size: asset.size});
+      return this.set('available', {version: asset.version, size: asset.size,
+        manual: asset.manual, incremental: Boolean(asset.baseVersion)});
     } catch (error) {
       if (this.stopped) return this.snapshot();
       if (background) return this.set(previous.phase, previous);
@@ -178,9 +182,10 @@ class Updater {
   }
 
   async download() {
-    if (this.setupInstall || this.stopped || !this.asset || !['available', 'error'].includes(this.state.phase)) return this.snapshot();
-    const {version, url, size, sha256, name} = this.asset;
-    this.set('downloading', {version, size, progress: 0});
+    if (this.stopped || !this.asset || this.asset.manual || !['available', 'error'].includes(this.state.phase)) return this.snapshot();
+    const {version, url, size, sha256, name, baseVersion} = this.asset;
+    const incremental = Boolean(baseVersion);
+    this.set('downloading', {version, size, incremental, progress: 0});
     const controller = new AbortController();
     this.controller = controller;
     let stage, deadline;
@@ -205,7 +210,7 @@ class Updater {
         const percent = Math.min(99, Math.floor(received * 100 / size));
         if (percent > progress) {
           progress = percent;
-          this.set('downloading', {version, size, progress});
+          this.set('downloading', {version, size, incremental, progress});
         }
         callback(null, chunk);
       }});
@@ -215,8 +220,8 @@ class Updater {
         await this.removeStage(stage);
         return this.snapshot();
       }
-      this.downloaded = {stage, archive, version, sha256};
-      return this.set('ready', {version, size, progress: 100});
+      this.downloaded = {stage, archive, version, sha256, baseVersion};
+      return this.set('ready', {version, size, incremental, progress: 100});
     } catch (error) {
       if (stage) await this.removeStage(stage);
       if (this.stopped) return this.snapshot();
@@ -228,7 +233,7 @@ class Updater {
   }
 
   async install() {
-    if (this.setupInstall || this.stopped || this.state.phase !== 'ready' || !this.downloaded) return this.snapshot();
+    if (this.stopped || this.state.phase !== 'ready' || !this.downloaded) return this.snapshot();
     const {stage, ...download} = this.downloaded;
     this.set('installing', {version: download.version});
     try {
@@ -236,8 +241,11 @@ class Updater {
       const helper = path.join(stage, 'apply-update.ps1');
       await fs.access(path.dirname(this.installDir), constants.W_OK);
       await fs.copyFile(path.join(__dirname, 'apply-update.ps1'), helper);
-      await fs.writeFile(plan, JSON.stringify({...download, pid: process.pid, installDir: this.installDir}));
-      await fs.writeFile(this.marker, JSON.stringify({stage, version: download.version, startedAt: Date.now()}));
+      await fs.writeFile(plan, JSON.stringify({...download, pid: process.pid, installDir: this.installDir,
+        setupInstall: this.setupInstall}));
+      await fs.writeFile(this.marker, JSON.stringify({
+        stage, version: download.version, startedAt: Date.now(), installDir: this.installDir,
+      }));
       if (this.stopped) throw new Error('App is exiting');
       const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
       const child = spawn(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helper, '-Plan', plan],
@@ -272,4 +280,4 @@ class Updater {
   }
 }
 
-module.exports = {Updater};
+module.exports = {Updater, releaseAsset};

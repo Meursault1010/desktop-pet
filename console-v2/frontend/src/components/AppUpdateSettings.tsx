@@ -5,7 +5,8 @@ import type {UpdateStatus} from '../host/types';
 
 function formatSize(bytes?: number) {
   if (!bytes || bytes < 0) return '';
-  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
+  if (bytes < 1e6) return `${Math.max(1, Math.round(bytes / 1e3))} KB`;
+  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
 }
 
 function statusText(status: UpdateStatus) {
@@ -13,7 +14,8 @@ function statusText(status: UpdateStatus) {
   switch (status.phase) {
     case 'checking': return '正在检查更新…';
     case 'current': return '已是最新版本';
-    case 'available': return ['发现新版本' + version, status.setupInstall ? '请查看发布页的安装版升级说明' : formatSize(status.size)].filter(Boolean).join(' · ');
+    case 'available': return ['发现新版本' + version, status.manual ? '请查看发布页的安装版升级说明' :
+      [status.incremental && '增量更新', formatSize(status.size)].filter(Boolean).join(' ')].filter(Boolean).join(' · ');
     case 'downloading': return status.progress === 100 ? '正在准备更新…' : '正在下载更新…';
     case 'ready': return `新版${version} 已下载，安装后会重新打开 Yuki`;
     case 'installing': return '正在退出并安装更新…';
@@ -53,7 +55,7 @@ export function AppUpdateSettings() {
   const locked = busy || phase === 'checking' || phase === 'downloading' || phase === 'installing';
   const download = phase === 'available' || phase === 'downloading';
   const install = phase === 'ready' || phase === 'installing';
-  const setupUpdate = phase === 'available' && status?.setupInstall;
+  const setupUpdate = phase === 'available' && status?.manual;
   const action = download ? host?.updateDownload : install ? host?.updateInstall : host?.updateCheck;
   const actionLabel = setupUpdate ? '打开下载页' : download ? '下载更新' : install ? '重启并安装' : '检查更新';
   const ActionIcon = download ? Download : install ? RotateCw : RefreshCw;

@@ -73,6 +73,39 @@ jobs:
           $process = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER',"/DIR=`"$compiler`"" -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw 'Inno Setup installation failed.' }
           ./build-setup.ps1 -Iscc (Join-Path $compiler 'ISCC.exe') -RequireManifest
+      - name: Create file-level updates for recent releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          YUKI_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $target = $env:YUKI_RELEASE_TAG.Substring(1)
+          $assets = "releases/electron/release-assets-v$target"
+          $firstDeltaClient = [version]'1.1.9'
+          if ([version]$target -le $firstDeltaClient) { return }
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=30"
+          if ($LASTEXITCODE) { throw "Could not list the previous releases." }
+          $bases = ($releases -join "`n") | ConvertFrom-Json | Where-Object {
+            -not $_.draft -and -not $_.prerelease -and $_.tag_name -cmatch '^v\d+\.\d+\.\d+$' -and
+            [version]$_.tag_name.Substring(1) -ge $firstDeltaClient -and
+            [version]$_.tag_name.Substring(1) -lt [version]$target -and
+            $_.assets.name -contains "yuki-win32-x64-$($_.tag_name).zip"
+          } | Sort-Object { [version]$_.tag_name.Substring(1) } -Descending | Select-Object -First 2
+          foreach ($release in $bases) {
+            $tag = $release.tag_name
+            $name = "yuki-win32-x64-$tag.zip"
+            $base = Join-Path $env:RUNNER_TEMP $name
+            try {
+              gh release download $tag --pattern $name --output $base --clobber
+              if ($LASTEXITCODE) { throw "Could not download the previous package $tag." }
+              python tools/build-update-delta.py $base "$assets/yuki-win32-x64-v$target.zip" $tag.Substring(1) $target "$assets/yuki-update-x64-$tag-to-v$target.zip"
+              if ($LASTEXITCODE) { throw "Could not generate the update from $tag." }
+            } catch {
+              Write-Warning "Skipping the delta from ${tag}: $($_.Exception.Message)"
+            } finally {
+              Remove-Item -LiteralPath $base -Force -ErrorAction SilentlyContinue
+            }
+          }
       - name: Publish release
         shell: pwsh
         env:
@@ -81,9 +114,12 @@ jobs:
         run: |
           $version = $env:YUKI_RELEASE_TAG
           $assets = "releases/electron/release-assets-v$($version.TrimStart('v'))"
-          gh release create $version @(
+          $files = @(
             "$assets/yuki-win32-x64-$version.zip",
             "$assets/yuki-setup-x64-$version.exe",
             "$assets/yuki-model-$version.part01",
             "$assets/yuki-model-$version.part02"
-          ) --verify-tag --title "Yuki $version" --notes-file RELEASE_NOTES.md
+          )
+          $files += @(Get-ChildItem -LiteralPath $assets -File -Filter "yuki-update-x64-*-to-$version.zip" | ForEach-Object FullName)
+          gh release create $version @files --verify-tag --title "Yuki $version" --notes-file RELEASE_NOTES.md
+          if ($LASTEXITCODE) { throw "Could not publish the release." }
