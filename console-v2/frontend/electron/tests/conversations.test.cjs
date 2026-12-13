@@ -20,7 +20,7 @@ test('conversations persist across restarts and take their title from the first 
   assert.deepEqual(reloaded.snapshot().messages.map(item=>item.content),['今天过得怎么样','很好']);
   assert.equal(reloaded.snapshot().activeId,id);assert.equal(reloaded.snapshot().persistence,true);
 });
-test('sessions stay separate and the newest twenty are kept',t=>{
+test('the recent list stays bounded and older conversations can be reopened after restart',t=>{
   const file=store(t,'many.json');const chats=new Conversations(file,{maxSessions:3});
   const ids=[];
   for(const text of ['第一个','第二个','第三个','第四个']){const snapshot=chats.create();ids.push(snapshot.activeId);chats.store(snapshot.activeId,[user('u-'+snapshot.activeId,text)]);}
@@ -29,6 +29,16 @@ test('sessions stay separate and the newest twenty are kept',t=>{
   assert.equal(snapshot.sessions.some(item=>item.title==='第一个'),false);
   const opened=chats.open(ids[ids.length-2]);assert.deepEqual(opened.messages[0].content,'第三个');
   assert.equal(opened.sessions.find(item=>item.id===ids[0]),undefined);
+  assert.equal(opened.archive.length,1);
+  assert.equal(opened.archive[0].id,ids[0]);
+  assert.equal(opened.archive[0].messages,undefined);
+  const restored=new Conversations(file,{maxSessions:3});
+  assert.equal(restored.archive[0].messages,undefined);
+  assert.equal(restored.open(ids[0]).messages[0].content,'第一个');
+  assert.equal(restored.snapshot().sessions.length,3);
+  assert.equal(restored.snapshot().archive.length,1);
+  assert.equal(restored.snapshot().archive[0].id,ids[1]);
+  assert.equal(new Conversations(file).snapshot().messages[0].content,'第一个');
 });
 test('turning persistence off deletes the file and keeps the run usable until it returns',t=>{
   const file=store(t,'memory-only.json');const chats=new Conversations(file);
@@ -43,13 +53,83 @@ test('turning persistence off deletes the file and keeps the run usable until it
   assert.equal(new Conversations(file).snapshot().messages[0].content,'这一条不该落盘');
   assert.throws(()=>chats.setPersistence('yes'),/开关无效/);
 });
-test('damaged files degrade to an empty store instead of blocking chat',t=>{
+test('damaged files switch to memory-only chat without overwriting the original',t=>{
   const file=store(t,'broken.json');fs.writeFileSync(file,'{not json');
   const chats=new Conversations(file);
-  assert.deepEqual(chats.snapshot(),{persistence:true,activeId:'',sessions:[],messages:[]});
+  assert.equal(chats.snapshot().persistence,false);
+  assert.match(chats.snapshot().warning,/原文件已保留/);
+  chats.create();
+  assert.equal(fs.readFileSync(file,'utf8'),'{not json');
   fs.writeFileSync(file,JSON.stringify({persistence:true,activeId:'ghost',sessions:[{id:'s1',title:'坏',messages:[{role:'wizard',content:'x'}]}]}));
   const second=new Conversations(file);
   assert.equal(second.snapshot().sessions.length,0);assert.equal(second.snapshot().activeId,'');
+});
+test('archives are loaded on demand, exported without attachments, and cleared with the index',async t=>{
+  const file=store(t,'conversations.json'),chats=await Conversations.loadAsync(file,{maxSessions:1});
+  const first=(await chats.create()).activeId;
+  await chats.store(first,[{...user('q','带附件的问题'),files:[{id:'private',name:'privatefile',kind:'document'}]},bot('a','来自雪的答复')]);
+  const second=(await chats.create()).activeId;
+  await chats.store(second,[user('u','新对话的问题')]);
+  assert.equal(fs.readFileSync(file,'utf8').includes('来自雪的答复'),false);
+  assert.equal(fs.readdirSync(chats.archiveDir).length,1);
+  assert.equal(await chats.export(first),'带附件的问题\r\n\r\n你\r\n带附件的问题\r\n\r\n雪\r\n来自雪的答复\r\n');
+  assert.equal(chats.snapshot().activeId,second);
+  const again=await Conversations.loadAsync(file,{maxSessions:1});
+  const [opened,created]=await Promise.all([again.open(first),again.create()]);
+  assert.equal(opened.messages[1].content,'来自雪的答复');
+  assert.equal(created.archive.length,2);
+  await again.remove(first);
+  assert.equal(fs.readdirSync(chats.archiveDir).length,1);
+  await again.clear();
+  assert.equal(fs.readdirSync(chats.archiveDir).length,0);
+  assert.deepEqual((await Conversations.loadAsync(file)).snapshot().archive,[]);
+});
+test('long chats archive whole earlier turns without losing recent context or sending old text',async t=>{
+  const file=store(t,'conversations.json'),chats=await Conversations.loadAsync(file);
+  const id=(await chats.create()).activeId;
+  const conversation=Array.from({length:402},(_,i)=>(i%2?bot:user)('m-'+i,'内容'+i));
+  await chats.store(id,conversation.slice(0,400));
+  const next=await chats.store(id,conversation);
+  assert.equal(next.messages.length,102);
+  assert.equal(next.activeId,id);
+  assert.equal(next.archive[0].count,300);
+  const restored=await Conversations.loadAsync(file);
+  const previous=await restored.open(next.archive[0].id);
+  assert.deepEqual([...previous.messages,...next.messages],conversation);
+  await restored.store(id,[user('q','问题'),bot('a','回'.repeat(6500))]);
+  assert.equal((await Conversations.loadAsync(file)).snapshot().messages.at(-1).content.length,6500);
+});
+test('disabling persistence clears archives on disk but keeps them in memory until exit',async t=>{
+  const file=store(t,'private.json'),chats=await Conversations.loadAsync(file,{maxSessions:1});
+  const first=(await chats.create()).activeId;
+  await chats.store(first,[user('q','不落盘')]);
+  await chats.create();
+  await chats.setPersistence(false);
+  assert.equal(fs.existsSync(file),false);
+  assert.equal(fs.readdirSync(chats.archiveDir).length,0);
+  assert.equal((await chats.open(first)).messages[0].content,'不落盘');
+  assert.equal(fs.existsSync(file),false);
+});
+test('a missing archive never evicts a recent conversation and can be explicitly removed',async t=>{
+  const file=store(t,'conversations.json'),chats=await Conversations.loadAsync(file,{maxSessions:1});
+  const first=(await chats.create()).activeId;
+  await chats.store(first,[user('q','旧对话')]);
+  const second=(await chats.create()).activeId;
+  await chats.store(second,[user('u','新对话')]);
+  fs.unlinkSync(path.join(chats.archiveDir,fs.readdirSync(chats.archiveDir)[0]));
+  await assert.rejects(chats.open(first),/归档/);
+  assert.equal(chats.snapshot().activeId,second);
+  assert.equal(chats.snapshot().messages[0].content,'新对话');
+  assert.equal((await chats.remove(first)).archive.length,0);
+});
+test('a failed archive write leaves the previous conversation and disk index unchanged',async t=>{
+  const file=store(t,'conversations.json'),chats=await Conversations.loadAsync(file,{maxSessions:1});
+  const id=(await chats.create()).activeId;
+  await chats.store(id,[user('q','旧对话')]);
+  fs.writeFileSync(chats.archiveDir,'blocked');
+  await assert.rejects(chats.create(),/没有保存成功/);
+  assert.equal(chats.snapshot().activeId,id);
+  assert.equal((await Conversations.loadAsync(file)).snapshot().messages[0].content,'旧对话');
 });
 test('storage rejects oversized content, unknown shapes and missing sessions',t=>{
   const file=store(t,'reject.json');const chats=new Conversations(file);

@@ -1,26 +1,36 @@
 'use strict';
 const $=id=>document.getElementById(id);let current,editTimer;
 function render(state){
- current=state;const loading=['loading','ocr'].includes(state.phase),error=state.phase==='error',waiting=state.awaitingContinuation===true;
+ const changed=current&&(state.source!==current.source||state.awaitingContinuation!==current.awaitingContinuation||state.offerCapture!==current.offerCapture);
+ if(changed)clearTimeout(editTimer);
+ current=state;const loading=['loading','ocr'].includes(state.phase)||state.readingNext,error=state.phase==='error',waiting=state.awaitingContinuation===true;
  $('direction').textContent=state.target==='English'?'中文 → English':state.target?'外语 → 中文':'划线翻译';
  $('status').className='status'+(loading?' loading':error?' error':'');
-  $('status').textContent=state.error||(waiting?'已保留本页原文。翻页后划选或框选句子的剩余部分。':state.phase==='ocr'?'正在识别文字…':loading?'正在翻译…':'');
+  $('status').textContent=state.error||(state.readingNext?'正在识别下一页文字…':waiting?'已保留本页原文。翻页后划选或框选句子的剩余部分。':state.phase==='ocr'?'正在识别文字…':loading?'正在翻译…':'');
   $('result').setAttribute('aria-busy',String(loading));
-  $('status').hidden=!waiting&&!loading&&!state.error;$('result').textContent=state.text||'';
+  $('status').hidden=!waiting&&!loading&&!state.error;$('result').textContent=waiting?'':state.text||'';
   $('source').disabled=waiting;
+  $('original').querySelector('summary span').textContent=waiting?'已保留，等待下一段':'修改后自动翻译';
   $('continue').hidden=!waiting&&(!state.source||!['done','error','loading'].includes(state.phase));
   $('continue').textContent=waiting?'取消拼接':'接下一页';
-  if(document.activeElement!==$('source')&&$('source').value!==state.source)$('source').value=state.source||'';
+  $('capture').hidden=!state.offerCapture;
+  $('copy').hidden=waiting||!!state.offerCapture;
+  if((changed||document.activeElement!==$('source'))&&$('source').value!==state.source)$('source').value=state.source||'';
  $('original').hidden=false;$('copy').disabled=state.phase!=='done'||!state.text;$('copy').querySelector('span').textContent='复制译文';
  $('retry').hidden=waiting||!error||!state.source;$('method').textContent=(state.method==='ocr'?'OCR 取词':'划词取文')+' · 不保存';
 }
 window.translation.subscribe(render);window.translation.snapshot().then(state=>{if(!current)render(state);});
-async function control(name){try{await window.translation.control(name);if(name==='copy')$('copy').querySelector('span').textContent='已复制';}catch{$('status').hidden=false;$('status').textContent='操作失败，请重试';}}
+async function control(name){if(name==='close'||name==='capture')clearTimeout(editTimer);try{await window.translation.control(name);if(name==='copy')$('copy').querySelector('span').textContent='已复制';}catch{$('status').hidden=false;$('status').textContent='操作失败，请重试';}}
 $('close').onclick=()=>control('close');$('copy').onclick=()=>control('copy');$('retry').onclick=()=>control('retry');$('continue').onclick=()=>control('continue');
- $('source').addEventListener('input',event=>{
-  const value=event.target.value;clearTimeout(editTimer);
+$('capture').onclick=()=>control('capture');
+ function scheduleEdit(event){
+  clearTimeout(editTimer);
+  if(event.isComposing)return;
+  const value=event.target.value;
   editTimer=setTimeout(()=>window.translation.edit(value).catch(()=>{ $('status').hidden=false;$('status').textContent='原文修改失败，请重试';}),450);
- });
+ }
+ $('source').addEventListener('input',scheduleEdit);
+ $('source').addEventListener('compositionend',scheduleEdit);
 document.addEventListener('keydown',event=>{if(event.key==='Escape')void control('close');});
 // Pointer capture keeps dragging continuous even when the pointer leaves the window.
 // Capture event coordinates immediately so queued IPC cannot lose a quick gesture.

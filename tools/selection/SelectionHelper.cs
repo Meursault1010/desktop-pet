@@ -19,9 +19,19 @@ class SelectionHelper {
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window,uint flags);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr process,uint flags,StringBuilder path,ref int length);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window,StringBuilder name,int max);
     [DllImport("user32.dll")] static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")] static extern IntPtr GetClipboardOwner();
+    [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr window);
+    [DllImport("user32.dll")] static extern bool CloseClipboard();
+    [DllImport("user32.dll",SetLastError=true)] static extern IntPtr GetClipboardData(uint format);
+    [DllImport("kernel32.dll")] static extern UIntPtr GlobalSize(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr handle);
+    [DllImport("user32.dll",SetLastError=true)] static extern uint EnumClipboardFormats(uint format);
     [DllImport("user32.dll")] static extern uint GetDoubleClickTime();
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
@@ -50,41 +60,123 @@ class SelectionHelper {
     static bool Down(int key){return (GetAsyncKeyState(key)&0x8000)!=0;}
     static bool Target(IntPtr hwnd){return hwnd!=IntPtr.Zero&&hwnd==GetForegroundWindow();}
     static string Class(IntPtr hwnd){var b=new StringBuilder(256);GetClassName(hwnd,b,256);return b.ToString();}
-    static string Text(AutomationElement element,out bool password){
+    static string Text(AutomationElement element,out bool password,int depth){
         password=false;
-        for(int n=0;element!=null&&n<5;n++,element=TreeWalker.ControlViewWalker.GetParent(element)){
+        for(int n=0;element!=null&&n<depth;n++){
             if(element.Current.IsPassword){password=true;return null;}
             object pattern;
             if(element.TryGetCurrentPattern(TextPattern.Pattern,out pattern)){
                 var ranges=((TextPattern)pattern).GetSelection();
                 if(ranges.Length>0){var value=ranges[0].GetText(6001);if(!String.IsNullOrWhiteSpace(value))return value;}
             }
+            if(n+1<depth)element=TreeWalker.ControlViewWalker.GetParent(element);
         }
         return null;
     }
     static void ReadUia(IntPtr hwnd,int x,int y){
         // This process can be killed independently if a target's COM provider hangs.
         bool password=false;string text=null;
+        uint pid;GetWindowThreadProcessId(hwnd,out pid);
+        int depth=IsWps(pid)?1:5;
         var focused=AutomationElement.FocusedElement;
         if(focused!=null){if(focused.Current.IsPassword){Emit(new {blocked=true});return;}
-            uint pid;GetWindowThreadProcessId(hwnd,out pid);
-            if(focused.Current.ProcessId==pid)text=Text(focused,out password);
+            if(SameReader((uint)focused.Current.ProcessId,pid))text=Text(focused,out password,depth);
         }
         if(password){Emit(new {blocked=true});return;}
         if(String.IsNullOrWhiteSpace(text)){
             var at=AutomationElement.FromPoint(new System.Windows.Point(x,y));
-            uint pid;GetWindowThreadProcessId(hwnd,out pid);
-            if(at!=null&&at.Current.ProcessId==pid)text=Text(at,out password);
+            if(at!=null&&SameReader((uint)at.Current.ProcessId,pid))text=Text(at,out password,depth);
         }
-        Emit(new {text=Target(hwnd)?text:null,blocked=password});
+        if(!Target(hwnd)){Emit(new {skipped=true});return;}
+        Emit(new {text=text,blocked=password});
     }
     static bool Terminal(IntPtr hwnd){
         string cls=Class(hwnd);
         if(cls=="ConsoleWindowClass"||cls=="CASCADIA_HOSTING_WINDOW_CLASS"||cls=="mintty"||cls=="PuTTY")return true;
         uint id;GetWindowThreadProcessId(hwnd,out id);
-        try{string name=Process.GetProcessById((int)id).ProcessName.ToLowerInvariant();return name.Contains("terminal")||name=="cmd"||name=="powershell"||name=="pwsh"||name=="conemu64"||name=="wezterm-gui";}catch{return true;}
+        var name=ImageName(ImagePath(id));
+        return String.IsNullOrEmpty(name)||name.Contains("terminal")||name=="cmd"||name=="powershell"||name=="pwsh"||name=="conemu64"||name=="wezterm-gui";
+    }
+    // Framework Process.ProcessName can enumerate the entire process table.
+    // Query only the window's owner, outside the low-level mouse hook.
+    static string ImagePath(uint pid){
+        var process=OpenProcess(0x1000,false,pid);
+        if(process==IntPtr.Zero)return "";
+        try{
+            int length=1024;var path=new StringBuilder(length);
+            return QueryFullProcessImageName(process,0,path,ref length)?path.ToString():"";
+        }finally{CloseHandle(process);}
+    }
+    static string ImageName(string path){return Path.GetFileNameWithoutExtension(path).ToLowerInvariant();}
+    static bool ReaderName(string name){
+        return name=="wpspdf"||name=="wps"||name=="wpsoffice";
+    }
+    static bool IsWps(uint pid){return ReaderName(ImageName(ImagePath(pid)));}
+    static bool SameReader(uint first,uint second){
+        if(first==0||second==0)return false;
+        if(first==second)return true;
+        // WPS hosts the document and clipboard in a child process, while
+        // the top-level foreground window belongs to the main executable.
+        var a=ImagePath(first);var b=ImagePath(second);
+        if(!ReaderName(ImageName(a))||!ReaderName(ImageName(b)))return false;
+        var dir=Path.GetDirectoryName(a);
+        return !String.IsNullOrEmpty(dir)&&String.Equals(dir,Path.GetDirectoryName(b),StringComparison.OrdinalIgnoreCase);
+    }
+    // Some WPS PDFs leave delayed text formats registered with no data.
+    // Confirm this twice against the unchanged clipboard. Never treat an
+    // inaccessible clipboard, another owner or a non-text format as empty.
+    static bool EmptyReaderClipboard(IntPtr hwnd,uint before){
+        uint ownerPid,targetPid;
+        var owner=GetClipboardOwner();
+        GetWindowThreadProcessId(owner,out ownerPid);GetWindowThreadProcessId(hwnd,out targetPid);
+        if(owner==IntPtr.Zero||!IsWps(targetPid)||!SameReader(ownerPid,targetPid))return false;
+        for(int n=0;n<2;n++){
+            if(n>0)Thread.Sleep(35);
+            if(!Target(hwnd)||!OpenClipboard(IntPtr.Zero))return false;
+            try{
+                if(GetClipboardSequenceNumber()!=before||GetClipboardOwner()!=owner)return false;
+                uint format=0;bool found=false;
+                while((format=EnumClipboardFormats(format))!=0){
+                    // CF_LOCALE and OLE bookkeeping describe the text object.
+                    // They are not additional document payloads.
+                    if(format==16)continue;
+                    if(format>=0xC000){
+                        string name=DataFormats.GetFormat((int)format).Name;
+                        if(name=="DataObject"||name=="Ole Private Data")continue;
+                    }
+                    if(format!=1&&format!=13&&format!=7)return false;
+                    found=true;
+                    if(GetClipboardData(format)!=IntPtr.Zero||Marshal.GetLastWin32Error()!=0)return false;
+                }
+                if(!found||Marshal.GetLastWin32Error()!=0)return false;
+            }finally{CloseClipboard();}
+        }
+        return GetClipboardSequenceNumber()==before&&GetClipboardOwner()==owner;
+    }
+    // WinForms GetText can wait on OLE retries even if the clipboard is just
+    // temporarily busy. Try once per poll. Windows also synthesizes Unicode
+    // for ANSI text. Never read a different owner's data or an unbounded block.
+    static string TryReadText(uint sequence,IntPtr owner){
+        if(!OpenClipboard(IntPtr.Zero))return null;
+        try{
+            if(GetClipboardSequenceNumber()!=sequence||GetClipboardOwner()!=owner)return null;
+            var handle=GetClipboardData(13); // CF_UNICODETEXT
+            if(handle==IntPtr.Zero)return null;
+            int length=(int)Math.Min(6001UL,GlobalSize(handle).ToUInt64()/2);
+            if(length==0)return null;
+            var ptr=GlobalLock(handle);
+            if(ptr==IntPtr.Zero)return null;
+            try{
+                string value=Marshal.PtrToStringUni(ptr,length);
+                int end=value.IndexOf('\0');
+                return end<0?value:value.Substring(0,end);
+            }finally{GlobalUnlock(handle);}
+        }finally{CloseClipboard();}
     }
     static void Copy(IntPtr hwnd){
+        // This STA owns the previous clipboard restore. Service OLE's pending
+        // messages so WPS can take ownership on consecutive selections.
+        Application.DoEvents();
         // Never inject Ctrl+C into terminals (it can interrupt a running command).
         if(!Target(hwnd)||Terminal(hwnd)||Down(1)||Down(17)||Down(18)||Down(91)||Down(92)){Emit(new {text=(string)null,skipped=true});return;}
         if(Down(16)){Emit(new {text=(string)null,retryable=true});return;}
@@ -94,48 +186,78 @@ class SelectionHelper {
             foreach(var format in original.GetFormats(false)){
                 var data=original.GetData(format,false);
                 // Fail closed instead of overwriting formats we cannot preserve.
-                if(data==null)throw new Exception("Clipboard backup unavailable");
+                if(data==null){
+                    if(EmptyReaderClipboard(hwnd,before)){original=null;break;}
+                    throw new Exception("Clipboard backup unavailable");
+                }
                 var stream=data as MemoryStream;if(stream!=null)data=new MemoryStream(stream.ToArray());
                 backup.SetData(format,false,data);
             }
         }
-        if(!Target(hwnd)||Down(1)||Down(16)||Down(17)||Down(18)||Down(91)||Down(92)||GetClipboardSequenceNumber()!=before){Emit(new {text=(string)null,skipped=true});return;}
+        if(!Target(hwnd)||Down(1)||Down(17)||Down(18)||Down(91)||Down(92)||GetClipboardSequenceNumber()!=before){Emit(new {text=(string)null,skipped=true});return;}
+        if(Down(16)){Emit(new {text=(string)null,retryable=true});return;}
         var keys=new Input[4];ushort[] vk={17,67,67,17};
         for(int i=0;i<4;i++){keys[i].type=1;keys[i].data.key=new KeyInput{vk=vk[i],flags=(uint)(i>=2?2:0)};}
         if(SendInput(4,keys,Marshal.SizeOf(typeof(Input)))!=4){Emit(new {text=(string)null,skipped=true});return;}
-        // A reader can publish clipboard formats in multiple steps. Read the
-        // completed update instead of the first sequence change.
+        // A reader can publish clipboard formats in multiple steps. WPS EPUB
+        // may leave an empty text format for several polls, or finish writing
+        // while text is being read. Keep the original backup for the whole
+        // copy transaction; never send another Ctrl+C between these writes.
         uint captured=before;int stable=0;IntPtr copyOwner=IntPtr.Zero;
-        for(int i=0;i<45&&stable<4&&Target(hwnd);i++){
+        string text=null;bool restored=false;
+        var wait=Stopwatch.StartNew();
+        while(wait.ElapsedMilliseconds<720&&Target(hwnd)){
+            Application.DoEvents();
             Thread.Sleep(15);
             uint current=GetClipboardSequenceNumber();
             if(current!=before){
                 var owner=GetClipboardOwner();
-                if(owner==IntPtr.Zero||(copyOwner!=IntPtr.Zero&&owner!=copyOwner)){
+                // The clipboard can briefly have no owner between EmptyClipboard
+                // and the reader publishing its delayed text formats.
+                if(owner==IntPtr.Zero){stable=0;continue;}
+                if(owner!=copyOwner&&copyOwner!=IntPtr.Zero){
                     Emit(new {text=(string)null,skipped=true});return;
+                }
+                if(copyOwner==IntPtr.Zero){
+                    uint ownerPid,targetPid;
+                    GetWindowThreadProcessId(owner,out ownerPid);GetWindowThreadProcessId(hwnd,out targetPid);
+                    if(!SameReader(ownerPid,targetPid)){Emit(new {skipped=true});return;}
                 }
                 copyOwner=owner;
             }
             stable=current!=before&&current==captured?stable+1:0;
             captured=current;
-        }
-        string text=null;bool restored=false;
-        if(captured!=before&&stable>=4&&Target(hwnd)){
-            try{
-                if(GetClipboardSequenceNumber()==captured&&GetClipboardOwner()==copyOwner&&Clipboard.ContainsText()){
-                    string candidate=Clipboard.GetText();
-                    if(GetClipboardSequenceNumber()==captured&&GetClipboardOwner()==copyOwner)text=candidate;
-                }
+            if(stable<2||!Target(hwnd))continue;
+            string candidate=TryReadText(captured,copyOwner);
+            if(GetClipboardSequenceNumber()!=captured||GetClipboardOwner()!=copyOwner){
+                stable=0;
+                continue;
             }
-            finally{
-                // Do not replace a newer clipboard written by the user/app.
-                if(GetClipboardSequenceNumber()==captured&&GetClipboardOwner()==copyOwner){if(original==null)Clipboard.Clear();else Clipboard.SetDataObject(backup,true,3,30);restored=true;}
-            }
+            if(String.IsNullOrWhiteSpace(candidate))continue;
+            text=candidate;
+            break;
         }
-        Emit(new {text=text,skipped=false,restored=restored,retryable=(captured==before||restored&&String.IsNullOrWhiteSpace(text))&&Target(hwnd)});
+        // Do not replace a newer clipboard written by the user/app.
+        if(captured!=before&&stable>=2&&GetClipboardSequenceNumber()==captured&&GetClipboardOwner()==copyOwner){
+            if(original==null)Clipboard.Clear();else Clipboard.SetDataObject(backup,true,3,30);
+            restored=true;
+        }
+        if(!Target(hwnd)){Emit(new {skipped=true});return;}
+        Emit(new {text=text,skipped=false,restored=restored,retryable=(captured==before||restored||GetClipboardOwner()==copyOwner)&&String.IsNullOrWhiteSpace(text)});
     }
     static bool Moved(Point start,Point now){
         return Math.Abs(now.X-start.X)>=3||Math.Abs(now.Y-start.Y)>=3;
+    }
+    // Do the process lookup on the message pump, never inside the low-level hook.
+    // Only report a boolean. No document title, path or process name is forwarded.
+    sealed class SelectionCandidate {
+        public IntPtr Window;
+        public Point End;
+        public uint Pid;
+        public bool TextGesture;
+        public void Send(){
+            Emit(new {kind="selection",hwnd=Window.ToInt64().ToString(),x=End.X,y=End.Y,pid=Pid,reader=TextGesture&&Target(Window)&&IsWps(Pid)});
+        }
     }
     static void RaisePopup(IntPtr hwnd,int owner){
         uint pid;GetWindowThreadProcessId(hwnd,out pid);
@@ -208,7 +330,8 @@ class SelectionHelper {
                         if(drag||twice){
                             uint pid;GetWindowThreadProcessId(origin,out pid);
                             if(pid!=0&&Array.IndexOf(exclude,(int)pid)<0&&!Down(18)&&!Down(17)&&!Down(91))
-                                events.Enqueue(new {kind="selection",hwnd=origin.ToInt64().ToString(),x=now.X,y=now.Y,pid=pid});
+                                events.Enqueue(new SelectionCandidate{Window=origin,End=now,Pid=pid,
+                                    TextGesture=twice||Math.Abs(now.X-start.X)>=3});
                         }
                         lastTime=input.time;lastRelease=now;lastOrigin=drag||twice?IntPtr.Zero:origin;origin=IntPtr.Zero;
                     }
@@ -223,10 +346,46 @@ class SelectionHelper {
             try{
                 pump.Tick+=(sender,args)=>{
                     if(parent.HasExited){Application.ExitThread();return;}
-                    while(events.Count>0)Emit(events.Dequeue());
+                    while(events.Count>0){
+                        var item=events.Dequeue();
+                        var selection=item as SelectionCandidate;
+                        if(selection!=null)selection.Send();else Emit(item);
+                    }
                 };
                 pump.Start();Application.Run();
             }finally{UnhookWindowsHookEx(hook);GC.KeepAlive(callback);}
+        }
+    }
+    // One request at a time over the parent process's private pipes. Keep UIA
+    // out of the hook process so a hung provider can still be replaced.
+    static void ServeRead(string line){
+        try{
+            var fields=line.Split(' ');
+            var hwnd=new IntPtr(Int64.Parse(fields[1]));
+            uint pid;GetWindowThreadProcessId(hwnd,out pid);
+            if(!Target(hwnd)||pid==0||pid!=UInt32.Parse(fields[4])){Emit(new {skipped=true});return;}
+            if(fields[0]=="uia")ReadUia(hwnd,Int32.Parse(fields[2]),Int32.Parse(fields[3]));
+            else if(fields[0]=="copy")Copy(hwnd);
+            else Emit(new {skipped=true});
+        }catch{Emit(new {text=(string)null,error="unavailable"});}
+    }
+    static void ServeReads(){
+        // Even with a flushed clipboard, Windows can still notify this STA
+        // when another program copies. A blocking pipe read here would stall
+        // that program until the next selection or the worker's idle timeout.
+        using(var dispatcher=new Control()){
+            dispatcher.CreateControl();
+            var input=new Thread(()=>{
+                try{
+                    string line;
+                    while((line=Console.ReadLine())!=null)
+                        dispatcher.BeginInvoke(new Action<string>(ServeRead),line);
+                }catch(IOException){/* Parent pipe closed. */}
+                finally{dispatcher.BeginInvoke(new Action(Application.ExitThread));}
+            });
+            input.IsBackground=true;
+            input.Start();
+            Application.Run();
         }
     }
     [STAThread] static void Main(string[] args){
@@ -244,9 +403,10 @@ class SelectionHelper {
         Console.OutputEncoding=new UTF8Encoding(false);SetProcessDPIAware();
         try{
             if(args[0]=="watch"){Watch(Array.ConvertAll(args[1].Split(','),Int32.Parse));return;}
+            if(args[0]=="read-loop"){ServeReads();return;}
             var hwnd=new IntPtr(Int64.Parse(args[1]));
             if(args[0]=="raise-popup"){RaisePopup(hwnd,Int32.Parse(args[2]));return;}
-            if(!Target(hwnd)){Emit(new {text=(string)null});return;}
+            if(!Target(hwnd)){Emit(new {text=(string)null,skipped=true});return;}
             if(args[0]=="uia")ReadUia(hwnd,Int32.Parse(args[2]),Int32.Parse(args[3]));
             else if(args[0]=="copy")Copy(hwnd);
         }catch{Emit(new {text=(string)null,error="unavailable"});}

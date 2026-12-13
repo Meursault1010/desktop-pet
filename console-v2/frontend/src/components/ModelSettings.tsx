@@ -3,6 +3,7 @@ import {Eye,EyeOff,Trash2} from 'lucide-react';
 import {host} from '../host';
 import type {LocalService,ModelConfigSnapshot,ModelConnectionTest,ReasoningEffort} from '../host/types';
 import cloudPresets from '../../electron/shared/cloud-presets.json';
+import {BuiltinModelSettings} from './BuiltinModelSettings';
 
 const LOCAL_HOSTS=['127.0.0.1','localhost','[::1]'];
 const LM_STUDIO='http://127.0.0.1:1234/v1';
@@ -18,6 +19,7 @@ type TestFeedback={kind:'success'|'manual'|'auth'|'network'|'address'|'response'
 type ConfirmAction={kind:'removeMainKey'}|{kind:'deleteProfile';id:string;name:string;endpoint:string;model:string;keyPresent:boolean}|{kind:'updateProfile';id:string;name:string;endpoint:string;model:string;keyPresent:boolean;diff:string}|{kind:'useProfile';id:string;name:string;endpoint:string;model:string};
 function classifyTestError(value:unknown,secret:string,local:boolean):TestFeedback{
   const raw=errorText(value,secret),text=raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,''),status=text.match(/\b(\d{3})\b/)?.[1];
+  if(local&&/内置|Qwen/.test(text))return {kind:'response',title:'内置模型暂时不可用',detail:text};
   if(status==='401'||status==='403'||text.includes('服务拒绝访问'))return {kind:'auth',title:'服务拒绝访问',detail:local?'检查本地服务要求的 API 密钥。':'检查 API 密钥和模型访问权限。'};
   if(/HTTPS|地址无效|URL|凭据|协议/i.test(text))return {kind:'address',title:'服务地址需要调整',detail:local?'填写本机服务提供的 API 地址，例如 http://127.0.0.1:11434/v1。':'使用服务商提供的 HTTPS API 根地址。'};
   if(/无法连接|超时|网络|fetch failed|ENOTFOUND|ECONN|TLS/i.test(text))return {kind:'network',title:'暂时无法连接服务',detail:local?'确认本地模型服务已启动，再检查端口和 API 地址。':'检查网络、地址和服务状态后重试。'};
@@ -193,7 +195,12 @@ export function ModelSettings({onSaved}:{onSaved?:()=>void}){
     if(action.kind==='useProfile'){setConfirmAction(null);await useProfile(true);}
   }
   useEffect(()=>{if(!confirmAction)return;const previous=document.activeElement as HTMLElement|null;confirmButtonRef.current?.focus();const onKey=(event:KeyboardEvent)=>{if(event.key==='Escape'){event.preventDefault();setConfirmAction(null);}};window.addEventListener('keydown',onKey);return()=>{window.removeEventListener('keydown',onKey);previous?.focus();};},[confirmAction]);
-  const picks=(services||[]).filter(item=>item.running||(item.builtin&&config?.builtinEnabled));
+  const picks=(services||[]).filter(item=>item.builtin?config?.builtinEnabled&&!config?.builtinImporting&&(!config?.builtinStatus||['installed','verified'].includes(config.builtinStatus.file)):item.running);
+  function builtinChanged(next:ModelConfigSnapshot){
+    if(config?.endpoint!==next.endpoint&&config?.endpoint===endpoint&&!key)editConnection(next.endpoint,next.model);
+    setConfig(next);
+    void scan();
+  }
   const connectionFields=<>
           <label>服务地址<input type="url" required disabled={busy} readOnly={!!preset} value={endpoint} onChange={e=>{setEndpoint(e.target.value);setKey('');setShowKey(false);setMessage('');setError('');clearConnectionTest();}} placeholder={local?OLLAMA:'https://api.example.com/v1'} maxLength={500}/></label>
           <label>模型名称<input list="model-config-options" disabled={busy} value={model} onChange={e=>{setModel(e.target.value);setTestResult(null);setTestFeedback(null);}} placeholder={preset?.model||(modelOptions.length?'选择或手动输入模型 ID':'手动输入，或测试后选择')} maxLength={300}/><datalist id="model-config-options">{[...new Set(modelOptions)].map(id=><option value={id} key={id}/>)}</datalist></label>
@@ -204,6 +211,7 @@ export function ModelSettings({onSaved}:{onSaved?:()=>void}){
       <div className="model-settings-main">
         {local&&<section className="model-config-block model-local" aria-label="本机模型服务">
           <div className="model-local-heading"><div><strong>本机模型服务</strong><span>选用已运行的模型服务或内置 Qwen</span></div><button type="button" className="text-link" disabled={scanning||!host?.modelDiscover} onClick={()=>void scan()}>{scanning?'扫描中…':'重新扫描'}</button></div>
+          <BuiltinModelSettings compact disabled={busy||writesBlocked} onChange={builtinChanged}/>
           {picks.length?<ul className="model-local-list">{picks.map(item=><li key={item.endpoint} className={item.endpoint===endpoint?'selected':''}>
             <div className="model-local-id"><strong>{item.label}</strong><small>{item.running?`${item.models.length} 个模型 · 端口 ${item.port}${item.models.length?` · ${item.models.slice(0,2).join('、')}${item.models.length>2?' 等':''}`:''}`:(item.note||'未启动')}</small></div>
             <button type="button" className="button secondary" disabled={busy||writesBlocked||item.endpoint===endpoint&&item.endpoint===config?.endpoint&&item.running} onClick={()=>void useService(item)}>{item.endpoint===endpoint&&item.endpoint===config?.endpoint&&item.running?'使用中':item.running?'选用':'启动并选用'}</button>

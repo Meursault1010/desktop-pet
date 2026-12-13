@@ -8,6 +8,7 @@ import type {Workbench} from '../useWorkbench';
 import type {Appearance} from '../workbenchPreferences';
 import {Toggle} from './SettingControls';
 import {AppUpdateSettings} from './AppUpdateSettings';
+import {BuiltinModelSettings} from './BuiltinModelSettings';
 import {GithubStarSettings} from './GithubStarSettings';
 
 export function GeneralSettings({pet,work,buttonHints,onButtonHintsChange,onReset,onExit}:{pet:ReturnType<typeof usePetController>;work:Workbench;buttonHints:boolean;onButtonHintsChange:(enabled:boolean)=>void;onReset:()=>void;onExit:()=>void}){
@@ -72,52 +73,3 @@ export function ShortcutSettings(){
 }
 export function MemorySettings(){const [persona,setPersona]=useState(''),[memory,setMemory]=useState(''),[message,setMessage]=useState('');useEffect(()=>{void host?.workbenchConfig?.().then(c=>{setPersona(c.persona||'');setMemory(c.memory||'');}).catch(e=>setMessage(String(e)));},[]);return <section className="content-section"><h2>雪的人设与长期记忆</h2><p className="muted">只保存你明确写下的内容，不自动记录剪贴板与使用轨迹。下一轮聊天生效；云端模式也会发送这些内容。</p><form className="settings-form" onSubmit={async e=>{e.preventDefault();try{await host?.workbenchSet?.({persona,memory});setMessage('人设与记忆已保存，下一轮对话生效');}catch(err){setMessage(String(err));}}}><SortableGroup scope="memory-entries"><label key="persona">补充人设<textarea value={persona} maxLength={3000} onChange={e=>setPersona(e.target.value)} placeholder="温柔、有自己的小想法，保持自然交流…"/></label><label key="memory">需要长期记住的事<textarea value={memory} maxLength={6000} onChange={e=>setMemory(e.target.value)} placeholder="写下称呼、偏好或约定。"/></label></SortableGroup><button className="button primary" disabled={!host?.workbenchSet}>保存人设与记忆</button><p role="status" className="muted">{message}</p></form></section>;}
 export function BubbleSettings(){const [style,setStyle]=useState('mist'),[message,setMessage]=useState('');useEffect(()=>{void host?.workbenchConfig?.().then(c=>setStyle(c.bubble||'mist')).catch(e=>setMessage(String(e)));},[]);return <section className="content-section"><h2>交谈气泡</h2><div className={'bubble-sample '+style}>你忙你的，我就在这里。</div><div className="segmented">{['light','mist','dark'].map((v,i)=><button key={v} className={style===v?'selected':''} aria-pressed={style===v} disabled={!host?.workbenchSet} onClick={async()=>{try{await host?.workbenchSet?.({bubble:v as 'light'|'mist'|'dark'});setStyle(v);setMessage('已应用到桌面聊天气泡');}catch(e){setMessage(String(e));}}}>{['雪白','冰蓝','星夜'][i]}</button>)}</div>{message&&<p className="muted">{message}</p>}</section>;}
-
-export function BuiltinModelSettings(){
-  const [enabled,setEnabled]=useState(false),[loaded,setLoaded]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState('');
-  const [importing,setImporting]=useState(false);
-  const [idleUnload,setIdleUnload]=useState(false);
-  const [savingIdleUnload,setSavingIdleUnload]=useState(false);
-  useEffect(()=>{
-    let live=true,timer:ReturnType<typeof setTimeout>;
-    async function read(){
-      try{
-        const c=await host?.modelConfig?.();
-        if(!live||!c)return;
-        setEnabled(c.builtinEnabled===true);setLoaded(true);setImporting(c.builtinImporting===true);
-        setIdleUnload(c.builtinIdleUnload===true);
-        if(c.builtinImportError)setError(c.builtinImportError);
-        if(c.builtinImporting)timer=setTimeout(()=>void read(),600);
-      }catch{if(live){setImporting(false);setError('无法读取内置模型状态。');}}
-    }
-    void read();
-    return()=>{live=false;clearTimeout(timer);};
-  },[]);
-  async function change(value:boolean){
-    if(!host?.builtinModelSet)return;
-    setBusy(true);setError('');setMessage('');
-    try{const c=await host.builtinModelSet(value);setEnabled(c.builtinEnabled===true);if(!value||c.builtinEnabled)setMessage(value?'内置模型已开启':'内置模型已关闭，已停止 Yuki 启动的推理进程');}
-    catch(e){setError(String(e instanceof Error?e.message:e));const c=await host.modelConfig?.().catch(()=>null);if(c)setEnabled(c.builtinEnabled===true);}
-    finally{setBusy(false);}
-  }
-  async function changeIdleUnload(value:boolean){
-    if(!host?.builtinIdleUnloadSet)return;
-    setSavingIdleUnload(true);setError('');setMessage('');
-    try{
-      const config=await host.builtinIdleUnloadSet(value);
-      setIdleUnload(config.builtinIdleUnload===true);
-    }catch(error){
-      setError(error instanceof Error?error.message:String(error));
-    }finally{
-      setSavingIdleUnload(false);
-    }
-  }
-  return <section className="content-section">
-    <h2>内置模型与性能</h2>
-    <Toggle label="启用内置模型" description="启用本地 Qwen 模型。首次使用时可选择模型分卷所在文件夹。" checked={enabled} disabled={!loaded||busy||importing||savingIdleUnload||!host?.builtinModelSet} onChange={v=>void change(v)}/>
-    <Toggle label="空闲时释放模型内存" description="内置模型空闲 5 分钟后释放内存，下次使用时自动加载，首次响应可能稍慢。" checked={idleUnload} disabled={!loaded||!enabled||busy||importing||savingIdleUnload||!host?.builtinIdleUnloadSet} pending={savingIdleUnload} onChange={v=>void changeIdleUnload(v)}/>
-    {(busy||importing)&&<p role="status" className="muted">{importing?'正在合并、校验或启动内置模型…':enabled?'正在停止模型…':'正在准备模型，首次开启可能需要一些时间…'}</p>}
-    {error&&<p role="alert" className="save-error">{error}</p>}
-    {message&&<p role="status" className="muted">{message}</p>}
-  </section>;
-}

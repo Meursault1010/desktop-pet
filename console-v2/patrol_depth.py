@@ -21,7 +21,7 @@ _surface_scanner=ThreadPoolExecutor(max_workers=1,thread_name_prefix='yuki-depth
 def _scan_surfaces():
     # Native enumeration can take >100ms. No Qt objects or window mutations
     # belong on this worker; all geometry conversion and masks stay on the UI.
-    try:return visible_surfaces(limit=80,opaque_only=True),''
+    try:return visible_surfaces(limit=80),''
     except (OSError,RuntimeError,ValueError):
         return [],'窗口位置暂不可用，继续从前方经过'
 

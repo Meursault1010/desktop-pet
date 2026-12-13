@@ -73,7 +73,15 @@ class DesktopServices {
     if(removeLegacyGuessedCity)this.save();
     this.loadClipboardHistory();
     this.downloads=app.getPath('downloads');
-    try{for(const name of fs.readdirSync(this.downloads)){const stat=fs.statSync(path.join(this.downloads,name));this.seen.set(name,`${stat.size}:${stat.mtimeMs}`);}}catch(error){this.fail('下载目录首扫',error);}
+    this.changedDownloads=new Set();
+    this.clipboardRevision=0;
+    try{
+      for(const entry of fs.readdirSync(this.downloads,{withFileTypes:true})){
+        if(!entry.isFile())continue;
+        const stat=fs.statSync(path.join(this.downloads,entry.name),{throwIfNoEntry:false});
+        if(stat)this.seen.set(entry.name,`${stat.size}:${stat.mtimeMs}`);
+      }
+    }catch(error){this.fail('下载目录首扫',error);}
     // Do not replay notifications left by a previous session.
     try{for(const name of fs.readdirSync(this.inbox))this.inboxSeen=(this.inboxSeen||new Set()).add(name);}catch(error){this.fail('收件箱首扫',error);}
     this.inboxSeen ||= new Set();
@@ -119,7 +127,7 @@ class DesktopServices {
     void this.readClipboardBaseline();
     this.arm();this.watch();this.syncSystemSampler();
     this.onAC=()=>this.event('charging','接上电源了。');this.powerMonitor.on('on-ac',this.onAC);
-    this.rest=()=>{this.suspended=true;this.syncSystemSampler();this.disarm();for(const watcher of this.watchers)watcher.close();this.watchers=[];};
+    this.rest=()=>{this.suspended=true;this.syncSystemSampler();this.disarm();this.cancelScans();for(const watcher of this.watchers)watcher.close();this.watchers=[];};
     this.wake=()=>{
       if(!this.started)return;this.suspended=false;this.syncSystemSampler();this.arm();this.watch();
       try{this.scanDownloads();this.scanInbox();}catch(error){this.fail('唤醒扫描',error);}
@@ -199,38 +207,80 @@ class DesktopServices {
     if(this.watchers.length)return;
     for(const [directory,label] of [[this.downloads,'下载目录'],[this.inbox,'收件箱']]){
       let watcher=null;
-      try{watcher=fs.watch(directory,()=>this.queueScan());}catch(error){this.fail(label+'监听',error);continue;}
+      try{watcher=fs.watch(directory,(_event,name)=>{
+        if(!this.started||this.suspended)return;
+        this.queueScan(directory,name);
+      });}catch(error){this.fail(label+'监听',error);continue;}
       watcher.on('error',error=>{this.fail(label+'监听',error);watcher.close();this.watchers=this.watchers.filter(item=>item!==watcher);});
       this.watchers.push(watcher);
     }
   }
-  queueScan(){if(this.scanQueued)return;this.scanQueued=setTimeout(()=>{this.scanQueued=null;this.scanDownloads();this.scanInbox();},250);}
+  cancelScans(){
+    clearTimeout(this.scanQueued);clearTimeout(this.settleTimer);
+    this.scanQueued=this.settleTimer=null;
+    this.scanAll=this.inboxDirty=false;this.changedDownloads.clear();
+  }
+  queueScan(directory,name){
+    if(!directory||directory===this.inbox)this.inboxDirty=true;
+    if(!directory||directory===this.downloads){
+      // File notifications carry the changed name on Windows. Batch a burst
+      // without repeatedly calling stat on every other file in Downloads.
+      if(!name||name!==path.basename(name)||name==='.'||name==='..'||this.changedDownloads.size>=256)this.scanAll=true;
+      else if(!this.scanAll)this.changedDownloads.add(name);
+    }
+    if(this.scanQueued)return;
+    this.scanQueued=setTimeout(()=>{
+      this.scanQueued=null;
+      const names=this.scanAll?undefined:[...this.changedDownloads],inbox=this.inboxDirty;
+      this.scanAll=this.inboxDirty=false;this.changedDownloads.clear();
+      if(!names||names.length)this.scanDownloads(names);
+      if(inbox)this.scanInbox();
+    },250);
+  }
   readClipboardBaseline(){
-    return this.clipboard.readText().then(text=>{this.history.last=crypto.createHash('sha256').update(text).digest('hex');this.baseline=true;}).catch(error=>{this.baseline=true;this.fail('剪贴板基线',error);});
+    const revision=++this.clipboardRevision;
+    this.baseline=false;
+    if(this.history.paused)return Promise.resolve();
+    return this.clipboard.readText().then(text=>{
+      if(revision!==this.clipboardRevision)return;
+      this.history.last=crypto.createHash('sha256').update(text).digest('hex');this.baseline=true;
+    }).catch(error=>this.fail('剪贴板基线',error));
   }
   async readClipboard(){
-    if(!this.baseline||Date.now()<(this.clipboardSuppressedUntil||0))return;
-    if(this.history.capture(await this.clipboard.readText())){this.saveClipboardHistory();this.changed();}
+    if(this.suspended||this.history.paused||Date.now()<(this.clipboardSuppressedUntil||0))return;
+    if(!this.baseline)return this.readClipboardBaseline();
+    const revision=this.clipboardRevision,text=await this.clipboard.readText();
+    if(this.suspended||this.history.paused||revision!==this.clipboardRevision||Date.now()<(this.clipboardSuppressedUntil||0))return;
+    if(this.history.capture(text)){this.saveClipboardHistory();this.changed();}
   }
-  scanDownloads(){
-    const now=Date.now();let names;try{names=fs.readdirSync(this.downloads);}catch(error){this.fail('下载目录扫描',error);return;}
+  scanDownloads(changed){
+    const now=Date.now();let names;try{names=changed||fs.readdirSync(this.downloads);}catch(error){this.fail('下载目录扫描',error);return;}
     for(const name of names){
       if(/\.(crdownload|part|partial|tmp|download)$/i.test(name))continue;
-      const file=path.join(this.downloads,name);let stat;try{stat=fs.statSync(file);}catch{continue;}
+      const file=path.join(this.downloads,name);let stat;try{stat=fs.statSync(file);}catch(error){
+        if(error.code==='ENOENT'){this.pending.delete(name);this.seen.delete(name);}
+        continue;
+      }
       if(!stat.isFile())continue;
       const fingerprint=`${stat.size}:${stat.mtimeMs}`;
-      if(this.seen.get(name)===fingerprint)continue;
+      if(this.seen.get(name)===fingerprint){this.pending.delete(name);continue;}
       const prior=this.pending.get(name);
       if(prior&&prior.size===stat.size&&prior.mtime===stat.mtimeMs&&now-prior.since>=4500){
         this.seen.set(name,fingerprint);this.pending.delete(name);this.event('download',`下载目录已就绪：${name}`);
       }else if(!prior||prior.size!==stat.size||prior.mtime!==stat.mtimeMs){this.pending.set(name,{size:stat.size,mtime:stat.mtimeMs,since:now});}
     }
-    const existing=new Set(names);
-    for(const name of this.pending.keys())if(!existing.has(name))this.pending.delete(name);
-    for(const name of this.seen.keys())if(!existing.has(name))this.seen.delete(name);
+    if(!changed){
+      const existing=new Set(names);
+      for(const name of this.pending.keys())if(!existing.has(name))this.pending.delete(name);
+      for(const name of this.seen.keys())if(!existing.has(name))this.seen.delete(name);
+    }
+    if(this.pending.size&&this.started&&!this.suspended&&!this.settleTimer){
+      this.settleTimer=setTimeout(()=>{this.settleTimer=null;this.scanDownloads([...this.pending.keys()]);},4600);
+    }
   }
   scanInbox(){
-    for(const name of fs.readdirSync(this.inbox)){
+    let entries;try{entries=fs.readdirSync(this.inbox);}catch(error){this.fail('收件箱扫描',error);return;}
+    for(const name of entries){
       if(!/^[a-zA-Z0-9-]+\.json$/.test(name)||this.inboxSeen.has(name))continue;
       try{
         const file=path.join(this.inbox,name);
@@ -279,8 +329,8 @@ class DesktopServices {
     if(name==='notify'){if(typeof value!=='string'||value.length>600)throw new Error('提醒内容无效');this.notify?.(value);}
     else if(name==='autostart'){if(typeof value!=='boolean')throw new Error('开关值无效');const options={openAtLogin:value,path:process.execPath};if(!this.app.isPackaged)options.args=[path.resolve(__dirname,'index.cjs')];this.app.setLoginItemSettings(options);if(!!this.app.getLoginItemSettings().openAtLogin!==value)throw new Error('系统未能更新开机自启，请检查权限');}
     else if(name==='clipboard-delete'){if(typeof value!=='string')throw new Error('记录编号无效');this.history.entries=this.history.entries.filter(e=>e.id!==value);this.saveClipboardHistory();}
-    else if(name==='clipboard-pause'){if(typeof value!=='boolean')throw new Error('开关值无效');this.history.paused=value;this.save();}
-    else if(name==='clipboard-clear'){this.history.clear();this.saveClipboardHistory();}
+    else if(name==='clipboard-pause'){if(typeof value!=='boolean')throw new Error('开关值无效');this.history.paused=value;this.save();await this.readClipboardBaseline();}
+    else if(name==='clipboard-clear'){this.history.clear();this.saveClipboardHistory();await this.readClipboardBaseline();}
     else if(name==='clipboard-copy'){const entry=this.history.entries.find(e=>e.id===value);if(!entry)throw new Error('记录已经移除');await this.clipboard.writeText(entry.text);this.history.last=entry.id;}
     else if(name==='weather')await this.loadWeather(value);
     else throw new Error('未知桌面工具');
@@ -289,7 +339,7 @@ class DesktopServices {
   stop(){
     this.started=false;this.disarm();this.syncSystemSampler();
     for(const watcher of this.watchers)watcher.close();this.watchers=[];
-    if(this.scanQueued){clearTimeout(this.scanQueued);this.scanQueued=null;}
+    this.cancelScans();this.clipboardRevision++;
     clearTimeout(this.deviceReadyTimer);this.deviceReadyTimer=null;
     const worker=this.worker;this.worker=null;worker?.kill();
     const monitor=[['on-ac',this.onAC],['lock-screen',this.rest],['suspend',this.rest],['unlock-screen',this.wake],['resume',this.wake]];

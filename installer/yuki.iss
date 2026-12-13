@@ -212,6 +212,38 @@ begin
   end;
 end;
 
+// Setup overlays existing files. Reclaim only known obsolete release bytes.
+// Never follow a link, remove a whole subtree or touch a customized file.
+procedure RetireOriginal(const Relative, Digest: String);
+var
+  Root, Target, Parent: String;
+begin
+  Root := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  Target := AddBackslash(Root) + Relative;
+  Parent := Target;
+  repeat
+    if IsLinkOrUnreadable(Parent) then exit;
+    Parent := ExtractFileDir(Parent);
+  until CompareText(Parent, Root) = 0;
+  if IsLinkOrUnreadable(Root) then exit;
+  try
+    if CompareText(GetSHA256OfFile(Target), Digest) = 0 then
+      if DeleteFile(Target) then begin
+        Parent := ExtractFileDir(Target);
+        while (CompareText(Parent, Root) <> 0) and RemoveDir(Parent) do
+          Parent := ExtractFileDir(Parent);
+      end;
+  except
+    Log('Retained an inaccessible old resource.');
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep <> ssPostInstall) or (ExistingDirectory = '') then exit;
+  #include "retired-1.1.10.iss"
+end;
+
 function RemoveProfile(const Directory: String): Boolean;
 var
   Entry: TFindRec;

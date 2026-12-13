@@ -12,7 +12,23 @@ class LocalModel {
     Object.assign(this,{root,modelFile,log,fetch:fetchImpl,spawnProcess,idleTimeout});this.child=null;this.starting=null;this.stopped=false;
     this.idleUnload=false;this.activeUsers=0;this.idleTimer=null;this.stoppingChild=null;
   }
-  get available(){return fs.existsSync(path.join(this.root,'runtime/llama-server.exe'))&&fs.existsSync(this.modelFile);}
+  get fileState(){
+    try{
+      if(!fs.statSync(path.join(this.root,'runtime/llama-server.exe'),{throwIfNoEntry:false})?.isFile())return 'runtimeMissing';
+      if(this.inspectFile)return this.inspectFile();
+      const file=fs.statSync(this.modelFile,{throwIfNoEntry:false});
+      return !file?'missing':file.isFile()&&file.size?'installed':'corrupt';
+    }catch{return 'unreadable';}
+  }
+  get available(){return ['installed','verified'].includes(this.fileState);}
+  get fileError(){
+    return ({
+      runtimeMissing:'内置 Qwen 推理程序缺失，请用 Yuki 安装程序修复应用。',
+      missing:'内置 Qwen 模型文件缺失，请到「AI 助手 → 模型配置」下载或导入分卷。',
+      corrupt:'内置 Qwen 模型校验失败，请到「AI 助手 → 模型配置」重新下载或导入。',
+      unreadable:'无法读取内置 Qwen 模型，请检查模型文件的访问权限。'
+    })[this.fileState];
+  }
   async ready(){
     try{const r=await this.fetch(ENDPOINT+'/models',{signal:AbortSignal.timeout(1500),redirect:'error'});if(!r.ok)return false;const data=await r.json();return data.data?.some(x=>x.id===MODEL)===true;}catch{return false;}
   }
@@ -20,11 +36,12 @@ class LocalModel {
     if(this.stopped)return Promise.reject(Error('本地模型已停止'));
     if(this.starting)return this.starting;
     this.cancelIdleTimer();
+    this.lastError='';
     this.starting=(async()=>{
       if(this.stoppingChild)await this.stoppingChild;
       if(this.stopped)throw Error('本地模型已停止');
       await this.start();
-    })().finally(()=>{this.starting=null;this.scheduleIdleUnload();});
+    })().catch(error=>{this.lastError=error.message;throw error;}).finally(()=>{this.starting=null;this.scheduleIdleUnload();});
     return this.starting;
   }
   waitUntilReady(signal){
@@ -66,7 +83,8 @@ class LocalModel {
   }
   async start(){
     if(await this.ready())return;
-    if(!this.available)throw Error('项目内的 Qwen 模型或推理运行库缺失，请恢复 local-model/qwen 目录。');
+    const issue=this.fileError;
+    if(issue)throw Error(issue);
     if(this.stopped)throw Error('本地模型已停止');
     if(!this.child){
       await new Promise((resolve,reject)=>{const server=net.createServer();server.once('error',()=>reject(Error('本地模型端口 1236 被占用，请关闭占用该端口的程序后重试。')));server.listen(1236,'127.0.0.1',()=>server.close(resolve));});
@@ -78,7 +96,13 @@ class LocalModel {
       this.child=child;this.failure=null;
       child.stderr.on('data',data=>this.log('[Qwen] '+data.toString().slice(-2000)));
       child.once('error',error=>{if(this.child===child)this.failure=error;});
-      child.once('close',code=>{if(this.child===child){this.child=null;this.cancelIdleTimer();this.failure=this.failure||Error('Qwen 进程已退出（'+code+'），请查看 Yuki 日志。');}});
+      child.once('close',code=>{if(this.child===child){
+        this.child=null;this.cancelIdleTimer();
+        if(!this.stoppingChild&&!this.stopped){
+          this.failure=this.failure||Error('内置 Qwen 启动失败或意外退出（'+code+'），请在「模型配置」校验文件并重试。');
+          this.lastError=this.failure.message;
+        }
+      }});
     }
     const deadline=Date.now()+START_TIMEOUT;
     while(Date.now()<deadline){

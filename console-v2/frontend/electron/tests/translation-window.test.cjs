@@ -8,7 +8,7 @@ function setup(ocr){
  const windows=new TranslationWindows({ipcMain:{handle:(name,callback)=>handlers.set(name,callback)},screen:{getDisplayNearestPoint:()=>({workArea:area})},translation:{cancel(){},snapshot:()=>({})},ocr,raisePopup:async()=>true});
  windows.guard=()=>{};
  windows.popup={getBounds:()=>({...bounds}),setPosition:(x,y)=>{bounds={...bounds,x,y};},setSize:(width,height)=>{bounds={...bounds,width,height};},hide(){},isDestroyed:()=>false,isVisible:()=>true};
- return {windows,gesture:input=>handlers.get('yuki:translation-gesture')({},input),captureRegion:region=>handlers.get('yuki:capture-region')({},region),bounds:()=>({...bounds})};
+ return {windows,gesture:input=>handlers.get('yuki:translation-gesture')({},input),captureRegion:region=>handlers.get('yuki:capture-region')({},region),control:name=>handlers.get('yuki:translation-control')({},name),edit:value=>handlers.get('yuki:translation-edit')({},value),bounds:()=>({...bounds})};
 }
 test('quick queued window drag uses event coordinates and keeps the title reachable',()=>{
  const {gesture,bounds}=setup();
@@ -134,10 +134,45 @@ test('a small OCR crop is enlarged, and a failed second page preserves the pendi
  };
  const region={x:10,y:20,width:80,height:20};
  prepareCrop();await captureRegion(region);
- assert.equal(restored,1);assert.equal(state.awaitingContinuation,true);assert.equal(state.source,'She opened the door');assert.match(state.error,/没有识别到文字/);
+ assert.equal(restored,1);assert.equal(state.awaitingContinuation,true);assert.equal(state.source,'She opened the door');assert.match(state.error,/没有识别到文字/);assert.equal(state.offerCapture,true);
  assert.deepEqual(cropped,{x:20,y:50,width:160,height:50});
  assert.deepEqual(resized,{width:346,height:108,quality:'best'});
  fail=false;prepareCrop();await captureRegion(region);
  assert.deepEqual(selections,[{event:{text:'before the guests arrived.',x:210,y:40},method:'ocr'}]);
  assert.equal(state.awaitingContinuation,false);
+});
+
+test('manual OCR requires a visible fallback, and cancelling the overlay restores its original state',async()=>{
+ const {windows,control,captureRegion,edit}=setup();
+ const state={phase:'error',offerCapture:false,source:''};
+ let captures=0,restored=0,edits=0,visible=true;
+ Object.assign(windows.translation,{enabled:true,snapshot:()=>({...state}),edit:async()=>{edits++;}});
+ windows.popup.isVisible=()=>visible;
+ windows.restorePopup=()=>{restored++;};
+ windows.capture=async()=>{captures++;};
+ await control('capture');assert.equal(captures,0);
+ state.offerCapture=true;visible=false;
+ await control('capture');await edit('stale draft');assert.equal(captures,0);assert.equal(edits,0);
+ visible=true;await control('capture');assert.equal(captures,1);
+ windows.restoreOnCancel=true;windows.overlay={destroy(){}};
+ await captureRegion(null);assert.equal(restored,1);assert.equal(state.offerCapture,true);
+ windows.overlay={destroy(){}};await captureRegion(null);assert.equal(restored,1);
+});
+
+test('cancelling continuation during OCR stops recognition and discards a late result',async()=>{
+ let finish,signal,submitted=0,visible=false;
+ const {windows,captureRegion,control}=setup({recognize:(_image,options)=>{
+  signal=options.signal;return new Promise(resolve=>{finish=resolve;});
+ }});
+ const state={awaitingContinuation:true,phase:'done',source:'She opened the door'};
+ Object.assign(windows.translation,{enabled:true,generation:1,snapshot:()=>({...state}),
+  update:change=>Object.assign(state,change),setContinuation:enabled=>Object.assign(state,{awaitingContinuation:enabled,readingNext:false}),
+  acceptSelection:()=>{submitted++;}});
+ windows.restorePopup=()=>{visible=true;};
+ windows.overlay={getContentBounds:()=>({x:0,y:0,width:400,height:300}),destroy(){}};
+ windows.captureImage={getSize:()=>({width:400,height:300}),crop:()=>({getSize:()=>({width:250,height:120}),toPNG:()=>Buffer.alloc(1)})};
+ const pending=captureRegion({x:2,y:10,width:250,height:120});
+ assert.equal(visible,true);assert.equal(state.readingNext,true);
+ await control('continue');assert(signal.aborted);assert.equal(state.awaitingContinuation,false);
+ finish({text:'another page'});await pending;assert.equal(submitted,0);assert.equal(state.source,'She opened the door');
 });

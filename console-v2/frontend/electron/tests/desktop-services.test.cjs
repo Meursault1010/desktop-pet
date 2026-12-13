@@ -46,6 +46,46 @@ test('async clipboard copy, settings persistence, drive snapshot and invalid act
   await assert.rejects(service.action({name:'clipboard-copy',value:'missing'}));
   await assert.rejects(service.action({name:'clipboard-pause',value:'true'}));
 });
+test('pause stops clipboard reads and resuming does not ingest a private copy',async t=>{
+  const {service,write}=fixture(t);
+  const reads=t.mock.method(service.clipboard,'readText');
+  await service.readClipboardBaseline();
+  await service.action({name:'clipboard-pause',value:true});
+  write('private');
+  await service.readClipboard();
+  assert.equal(reads.mock.callCount(),1);
+  await service.action({name:'clipboard-pause',value:false});
+  await service.readClipboard();
+  assert.deepEqual(service.history.entries,[]);
+  write('after resume');
+  await service.readClipboard();
+  assert.equal(service.history.entries[0].text,'after resume');
+  let finish;
+  reads.mock.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve;}));
+  const stale=service.readClipboard();
+  await service.action({name:'clipboard-clear'});
+  finish('stale');
+  await stale;
+  assert.deepEqual(service.history.entries,[]);
+});
+
+test('named download changes stat only the affected files, deduplicate bursts and handle removal',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {service,downloads}=fixture(t);
+  for(const name of ['old.zip','new.zip'])fs.writeFileSync(path.join(downloads,name),'x');
+  const stat=t.mock.method(fs,'statSync');
+  for(let i=0;i<100;i++)service.queueScan(downloads,'new.zip');
+  t.mock.timers.tick(250);
+  assert.equal(stat.mock.calls.filter(call=>String(call.arguments[0]).startsWith(downloads)).length,1);
+  assert.deepEqual([...service.pending.keys()],['new.zip']);
+  fs.unlinkSync(path.join(downloads,'new.zip'));
+  service.queueScan(downloads,'new.zip');
+  t.mock.timers.tick(250);
+  assert.equal(service.pending.size,0);
+  service.queueScan(downloads,null);
+  t.mock.timers.tick(250);
+  assert.deepEqual([...service.pending.keys()],['old.zip']);
+});
 test('download stabilizes once and the same filename can complete again',t=>{
   const {service,downloads,events}=fixture(t);
   const file=path.join(downloads,'example.zip');fs.writeFileSync(file,'a');

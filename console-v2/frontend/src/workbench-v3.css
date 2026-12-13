@@ -463,6 +463,12 @@ input:focus,textarea:focus,select:focus{background:var(--surface);border-color:v
 .model-local-heading{display:flex;align-items:center;justify-content:space-between;gap:16px}
 .model-local-heading>div{min-width:0}
 .model-local-heading .text-link{flex:none}
+.builtin-model-row,.builtin-model-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px}
+.builtin-model-row>span{flex:1 1 154px;min-width:0}
+.builtin-model-row small{display:block;white-space:normal;overflow-wrap:anywhere}
+.model-local .builtin-model-row{padding:12px 0;margin:0;align-self:start}
+.model-local:has(.builtin-model-row){align-content:start}
+.builtin-model-actions .button,.builtin-model-actions .text-link{white-space:nowrap}
 .model-local-list{margin-top:14px}
 .model-local-list li{padding:10px 11px}
 .model-config-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:16px}

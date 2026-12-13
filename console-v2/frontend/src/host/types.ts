@@ -17,7 +17,9 @@ export type DesktopSnapshot = {
 export type ReasoningEffort = 'auto'|'low'|'medium'|'high';
 export type LocalService={label:string;endpoint:string;port:string;builtin:boolean;running:boolean;models:string[];note:string};
 export type ModelProfileSnapshot = {id:string;name:string;endpoint:string;model:string;reasoningEffort?:ReasoningEffort;keyPresent:boolean};
-export type ModelConfigSnapshot = {builtinEnabled?:boolean;builtinIdleUnload?:boolean;builtinImporting?:boolean;builtinImportError?:string;allowRemoteAttachments?:boolean;endpoint:string;model:string;reasoningEffort?:ReasoningEffort;keyPresent:boolean;keyPersistent:boolean;secretUnavailable?:boolean;configUnavailable?:boolean;profiles?:ModelProfileSnapshot[]};
+export type BuiltinModelAction='download'|'import'|'verify'|'cancel';
+export type BuiltinModelStatus={file:'missing'|'corrupt'|'unreadable'|'runtimeMissing'|'installed'|'verified';canInstall:boolean;activity:Exclude<BuiltinModelAction,'cancel'>|'auto'|'starting'|'';percent:number;running:boolean;error:string};
+export type ModelConfigSnapshot = {builtinStatus?:BuiltinModelStatus;builtinEnabled?:boolean;builtinIdleUnload?:boolean;builtinImporting?:boolean;builtinImportError?:string;allowRemoteAttachments?:boolean;endpoint:string;model:string;reasoningEffort?:ReasoningEffort;keyPresent:boolean;keyPersistent:boolean;secretUnavailable?:boolean;configUnavailable?:boolean;profiles?:ModelProfileSnapshot[]};
 export type ModelConnectionTest = {endpoint:string;models:string[];listingAvailable:boolean;keyVerified:boolean;modelListed?:boolean|null;message:string};
 export type TranslationConfigSnapshot = {mode:'system'|'custom';provider:'local'|'cloud';endpoint:string;model:string;reasoningEffort?:ReasoningEffort;keyPresent:boolean};
 export type TranslationSnapshot={enabled:boolean;phase:string;source:string;text:string;error:string;target:string;method:string};
@@ -26,7 +28,7 @@ export type AttachmentMode='both'|'text'|'image';
 export type StoredAttachment={id:string;name:string;size:number;kind:'image'|'document';characters?:number};
 export type ConversationTurn={id:string;role:'user'|'assistant';content:string;attachments?:string[];files?:StoredAttachment[]};
 export type ChatSession={id:string;title:string;updatedAt:number;count:number};
-export type ConversationSnapshot={persistence:boolean;activeId:string;sessions:ChatSession[];messages:ConversationTurn[]};
+export type ConversationSnapshot={persistence:boolean;activeId:string;sessions:ChatSession[];messages:ConversationTurn[];archive?:ChatSession[];warning?:string};
 export type ChatAttachment={id:string;name:string;size:number;kind:'image'|'document';preview?:string;truncated:boolean;characters?:number;recognition?:'ocr';imageMode?:AttachmentMode};
 export type AttachmentReviewItem={id:string;name:string;size:number;kind:'image'|'document';imagePreview?:string;characters?:number;truncated:boolean;imageMode?:AttachmentMode;imageIncluded:boolean;textIncluded:boolean;textPreview:string};
 export type AttachmentReview={reviewId:string;endpoint:string;endpointHost:string;model:string;remote:boolean;authorized:boolean;items:AttachmentReviewItem[]};
@@ -76,6 +78,7 @@ export interface DesktopHost {
   conversations?():Promise<ConversationSnapshot>;
   conversationStore?(payload:{id:string;messages:ConversationTurn[]}):Promise<ConversationSnapshot>;
   conversationNew?():Promise<ConversationSnapshot>;
+  conversationExport?(id:string):Promise<boolean>;
   conversationOpen?(id:string):Promise<ConversationSnapshot>;
   conversationRename?(id:string,title:string):Promise<ConversationSnapshot>;
   conversationDelete?(id:string):Promise<ConversationSnapshot>;
@@ -96,6 +99,8 @@ export interface DesktopHost {
   workbenchTimersSubscribe?(listener:(value:TimersSnapshot)=>void):()=>void;
   workbenchTodoChange?(change:TimersTodoChange):Promise<TimersSnapshot>;
   builtinModelSet?(enabled:boolean):Promise<ModelConfigSnapshot>;
+  builtinModelAction?(action:BuiltinModelAction):Promise<ModelConfigSnapshot>;
+  onBuiltinModelChanged?(listener:()=>void):()=>void;
   builtinIdleUnloadSet?(enabled:boolean):Promise<ModelConfigSnapshot>;
   modelDiscover?():Promise<LocalService[]>;
   modelConfig?():Promise<ModelConfigSnapshot>;

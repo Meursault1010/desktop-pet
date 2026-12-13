@@ -3,7 +3,45 @@ const assert=require('node:assert/strict');
 const {EventEmitter}=require('node:events');
 const {PassThrough}=require('node:stream');
 const {test}=require('node:test');
-const {captureMonitor}=require('../main/selection.cjs');
+const {captureMonitor,SelectionReader}=require('../main/selection.cjs');
+
+function readerFixture(){
+ const workers=[];
+ const reader=new SelectionReader((_file,args)=>{
+  assert.deepEqual(args,['read-loop']);
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),kill(){this.killed=true;}});
+  workers.push(child);return child;
+ });
+ return {workers,reader,read:(mode='uia',signal)=>reader.read('fixture',[mode,'12','-120','75'],500,signal,42)};
+}
+test('native reader reuses one process across WPS gestures, with complete UTF-8 frames',async()=>{
+ const {workers,reader,read}=readerFixture();
+ try{
+  for(const mode of ['uia','copy','uia']){
+   const result=read(mode);
+   assert.equal(workers.length,1);
+   const worker=workers[0];
+   assert.equal(String(worker.stdin.read()),mode+' 12 -120 75 42\n');
+   const bytes=Buffer.from('{"text":"门廊"}\r\n');
+   worker.stdout.write(bytes.subarray(0,10));worker.stdout.write(bytes.subarray(10));
+   assert.equal((await result).text,'门廊');
+  }
+ }finally{reader.close();}
+ assert.equal(workers[0].killed,true);
+});
+test('cancelled or failed native worker cannot complete a later read',async()=>{
+ const {workers,reader,read}=readerFixture();
+ try{
+  const controller=new AbortController();
+  const pending=read('uia',controller.signal);controller.abort();
+  await assert.rejects(pending,/cancelled/);
+  const broken=read();workers[1].emit('close');await assert.rejects(broken,/unavailable/);
+  const next=read();
+  workers[0].stdout.write('{"text":"expired"}\n');workers[1].emit('error',Error('late exit'));
+  workers[2].stdout.write('{"text":"current"}\n');
+  assert.equal((await next).text,'current');
+ }finally{reader.close();}
+});
 
 function fixture(signal){
  const child=new EventEmitter();

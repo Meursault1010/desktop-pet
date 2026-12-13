@@ -13,7 +13,8 @@ function command(){
 }
 class LocalOCR {
  constructor({launch=spawn,getCommand=command,timeout=90000}={}){this.launch=launch;this.getCommand=getCommand;this.timeout=timeout;this.busy=false;}
- async recognize(buffer,{screenText=false}={}){
+ async recognize(buffer,{screenText=false,signal}={}){
+  signal?.throwIfAborted();
   if(this.busy)throw Error('正在识别另一张图片，请稍候');
   this.busy=true;
   try{
@@ -21,11 +22,13 @@ class LocalOCR {
    return await new Promise((resolve,reject)=>{
     const child=this.launch(exe,args,{windowsHide:true,stdio:['pipe','pipe','pipe']});
     let output='',size=0,settled=false;
-    const finish=(error,result)=>{if(settled)return;settled=true;clearTimeout(timer);if(error)reject(error);else resolve(result);};
+    const finish=(error,result)=>{if(settled)return;settled=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);if(error)reject(error);else resolve(result);};
+    const abort=()=>{if(settled)return;finish(signal.reason);child.kill();};
     const timer=setTimeout(()=>{child.kill();finish(Error('图片文字识别超时，请尝试裁剪图片'));},this.timeout);
     child.on('error',()=>finish(Error('无法启动本地 OCR')));
     child.stdin.on('error',()=>finish(Error('本地 OCR 输入失败')));
-    child.stdout.on('data',chunk=>{size+=chunk.length;if(size>1024*1024){child.kill();finish(Error('OCR 输出过大'));}else output+=chunk.toString('utf8');});
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data',chunk=>{if(settled)return;size+=Buffer.byteLength(chunk);if(size>1024*1024){child.kill();finish(Error('OCR 输出过大'));}else output+=chunk;});
     child.stderr.resume();
     child.on('close',code=>{
      if(settled)return;
@@ -36,6 +39,8 @@ class LocalOCR {
       finish(null,{text:result.text.slice(0,18000),truncated:!!result.truncated,lines:result.lines});
      }catch{finish(Error('本地 OCR 识别失败，请尝试其他图片'));}
     });
+    signal?.addEventListener('abort',abort,{once:true});
+    if(signal?.aborted){abort();return;}
     child.stdin.end(JSON.stringify({image:buffer.toString('base64'),...(screenText?{screenText:true}:{})}));
    });
   }finally{this.busy=false;}

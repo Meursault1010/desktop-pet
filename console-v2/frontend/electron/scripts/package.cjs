@@ -12,7 +12,7 @@ async function main(){
     throw new Error('VERSION must be a stable version such as 1.1.2.');
   }
   const root=path.dirname(frontend),work=path.join(project,'.electron-build');
-  const backend=path.join(work,'python-dist/yuki-backend');
+  const backend=process.env.YUKI_BACKEND_DIR?path.resolve(process.env.YUKI_BACKEND_DIR):path.join(work,'python-dist/yuki-backend');
   if(!fs.existsSync(path.join(backend,'yuki-backend.exe')))throw new Error('Build the frozen Python backend first (build-electron.ps1).');
   const ocr=path.join(work,'ocr-dist/yuki-ocr');
   const selection=path.join(work,'selection');
@@ -50,7 +50,9 @@ async function main(){
     }
     if(!source){if(optional)return;throw Error('Missing runtime dependency: '+name);}
     if(copied.has(source))return;copied.add(source);
-    fs.cpSync(source,path.join(stage,path.relative(frontend,source)),{recursive:true});
+    // Runtime readers do not consume JavaScript debug maps or TypeScript declarations.
+    fs.cpSync(source,path.join(stage,path.relative(frontend,source)),{recursive:true,
+      filter:file=>!/(?:\.[cm]?js\.map|\.d\.[cm]?ts(?:\.map)?)$/i.test(file)});
     const meta=JSON.parse(fs.readFileSync(path.join(source,'package.json'),'utf8'));
     for(const dep of Object.keys(meta.dependencies||{}))copyDependency(dep,source,dep in (meta.optionalDependencies||{}));
     for(const dep of Object.keys(meta.optionalDependencies||{}))copyDependency(dep,source,true);
@@ -70,9 +72,16 @@ async function main(){
     fs.cpSync(llamaRuntime,path.join(bundledModel,'runtime'),{recursive:true});
     fs.copyFileSync(path.join(localModel,'README.md'),path.join(bundledModel,'MODEL-NOTICE.txt'));
     fs.cpSync(selection,path.join(output,'resources/selection'),{recursive:true});
-    fs.cpSync(ocr,path.join(output,'resources/ocr'),{recursive:true});
+    // Both OpenCV consumers only process still frames. Leave the optional
+    // VideoCapture plugin in the build cache, not in either shipped runtime.
+    const imageRuntime=file=>!/^opencv_videoio_ffmpeg\d+_64\.dll$/i.test(path.basename(file));
+    fs.cpSync(ocr,path.join(output,'resources/ocr'),{recursive:true,filter:imageRuntime});
     const pet=path.join(output,'resources/pet');fs.mkdirSync(pet,{recursive:true});
-    fs.cpSync(backend,path.join(pet,'python'),{recursive:true});
+    const drafts=new Set(['_internal/assets/actions/waltz-preview','_internal/assets/actions/waltz-travel-preview']);
+    fs.cpSync(backend,path.join(pet,'python'),{recursive:true,filter:file=>{
+      const relative=path.relative(backend,file).split(path.sep).join('/');
+      return !drafts.has(relative)&&!relative.endsWith('.before-no-accessory-20261101.png')&&imageRuntime(file);
+    }});
     // Retain readable Python sources; the frozen backend already contains the only asset copy.
     for(const name of fs.readdirSync(root))if(name.endsWith('.py')&&!name.startsWith('test_'))fs.copyFileSync(path.join(root,name),path.join(pet,name));
     fs.writeFileSync(path.join(output,'使用说明.txt'),[

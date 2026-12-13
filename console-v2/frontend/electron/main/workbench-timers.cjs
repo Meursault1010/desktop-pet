@@ -149,7 +149,7 @@ class WorkbenchTimers {
     if(next===null)return;
     this.timer=this.setTimeoutImpl(()=>{this.timer=null;this.advance();this.arm();},Math.max(0,next-this.now())+50);
   }
-  advance(){
+  advance({resumed=false}={}){
     const now=this.now(),fired=[],dayChanged=this.rollFocusDay(now);
     if(this.focus.end&&now>=this.focus.end){
       const focusEnded=this.focus.mode==='focus',breakMinutes=this.focus.breakDuration;
@@ -158,48 +158,55 @@ class WorkbenchTimers {
         completed:this.focus.completed+(focusEnded?1:0)};
       fired.push({kind:'focus',at:now,text:focusEnded?`这段专注完成了。休息${breakMinutes}分钟，再继续吧。`:'休息结束，准备开始下一段专注吧。'});
     }
-    const due=this.todos.filter(item=>!item.done&&!item.notified&&item.due&&Date.parse(item.due)<=now);
+    const due=this.todos.filter(item=>!item.done&&!item.notified&&item.due&&Date.parse(item.due)<=now)
+      .sort((a,b)=>Date.parse(a.due)-Date.parse(b.due));
     if(due.length){
       due.forEach(item=>{item.notified=true;});
-      fired.push({kind:'todo',at:now,text:'待办提醒：'+due.map(item=>item.text).join('、')});
+      const prefix=resumed?`睡眠期间有 ${due.length} 项待办到期：`:due.length>3?`${due.length} 项待办到期：`:'待办提醒：';
+      const preview=due.slice(0,3).map(item=>{
+        const chars=Array.from(item.text),limit=due.length===1?48:12;
+        return chars.length>limit?chars.slice(0,limit).join('')+'…':item.text;
+      }).join('、');
+      fired.push({kind:'todo',at:now,text:prefix+preview+(due.length>3?' 等':'')});
     }
-    if(this.health.enabled&&this.health.next&&now>=this.health.next&&!this.focus.end){
+    const restDue=this.health.enabled&&this.health.next&&now>=this.health.next&&(resumed||!this.focus.end);
+    if(restDue){
       this.health={...this.health,next:now+this.health.minutes*60000};
-      fired.push({kind:'rest',at:now,text:'休息一下，喝点水，看看远处。雪陪你缓一缓。'});
+      if(!resumed)fired.push({kind:'rest',at:now,text:'休息一下，喝点水，看看远处。雪陪你缓一缓。'});
     }
     if(fired.length){this.save();this.deliver(fired);}
-    else if(dayChanged){this.save();this.changed();}
+    else if(dayChanged||restDue){this.save();this.changed();}
     return fired;
   }
   deliver(fired){
     fired.forEach(event=>{
       this.history=[event,...this.history].slice(0,20);
-      try{this.notify(event.text,event.kind);}
-      catch(error){this.log('提醒发送失败：'+String(error.message||error));}
     });
+    // One desktop card is shared by all timers. Never let a simultaneous
+    // break or focus message immediately replace a due task or mute its sound.
+    const todo=fired.find(event=>event.kind==='todo');
+    const focus=fired.find(event=>event.kind==='focus');
+    const primary=todo||focus||fired[0];
+    const extra=todo&&focus?(this.focus.mode==='break'?'（专注已完成）':'（休息已结束）'):'';
+    try{this.notify(primary.text+extra,primary.kind);}
+    catch(error){this.log('提醒发送失败：'+String(error.message||error));}
     try{this.changed();}catch(error){this.log('计时状态通知失败：'+String(error.message||error));}
   }
   suspend(){this.paused=true;if(this.timer){this.clearTimeoutImpl(this.timer);this.timer=null;}}
-  // Coming back from sleep never replays what was missed: todo and rest deadlines are
-  // marked spent in silence. A focus session still completes, because it counts as done.
-  wake({silent=false}={}){
-    const now=this.now();let dirty=false;
-    if(silent){
-      this.todos.forEach(item=>{if(!item.done&&!item.notified&&item.due&&Date.parse(item.due)<=now){item.notified=true;dirty=true;}});
-      if(this.health.next&&this.health.next<=now){this.health={...this.health,next:now+this.health.minutes*60000};dirty=true;}
-      // Silent bookkeeping still has to reach the page, or it keeps showing a reminder as pending.
-      if(dirty){this.save();this.changed();}
-    }
+  wake(){
     this.paused=false;
-    const fired=this.advance();
+    const fired=this.advance({resumed:true});
     this.arm();
     return fired;
   }
   start(){
-    if(!this.powerMonitor?.on||this.listening.length)return;
+    if(this.listening.length)return;
+    this.paused=false;
+    this.arm();
+    if(!this.powerMonitor?.on)return;
     const on=(name,fn)=>{this.powerMonitor.on(name,fn);this.listening.push([name,fn]);};
     on('suspend',()=>this.suspend());
-    on('resume',()=>this.wake({silent:true}));
+    on('resume',()=>this.wake());
   }
   stop(){
     if(this.timer)this.clearTimeoutImpl(this.timer);

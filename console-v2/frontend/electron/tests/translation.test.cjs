@@ -154,6 +154,68 @@ test('a temporary copy failure retries the current selection',async()=>{
  await watcher.capture('helper',{hwnd:'123',x:4,y:5},0);
  assert.deepEqual(texts,['I']);assert.equal(copies,2);
 });
+test('a single WPS selection survives a temporarily unavailable clipboard',async()=>{
+ for(const failure of [{error:'unavailable'},new Error('unavailable'),{retryable:true}]){
+  const calls=[],seen=[];
+  const watcher=new SelectionWatcher({read:async(_exe,[mode])=>{
+   calls.push(mode);
+   if(mode==='uia')return {};
+   if(calls.length===2){if(failure instanceof Error)throw failure;return failure;}
+   return {text:'sheriff'};
+  }});
+  watcher.on('text',event=>seen.push(event.text));
+  watcher.on('unreadable',()=>seen.push('missed'));
+  await watcher.capture('helper',{reader:true,hwnd:'123',x:4,y:5},0);
+  assert.deepEqual(seen,['sheriff']);
+  assert.deepEqual(calls,['uia','copy','uia','copy']);
+ }
+});
+test('WPS can finish publishing its selection during retry without a second copy',async()=>{
+ const seen=[],calls=[];
+ const watcher=new SelectionWatcher({read:async(_exe,[mode])=>{
+  calls.push(mode);
+  if(mode==='copy')return {retryable:true};
+  return calls.length===1?{}:{text:'I called'};
+ }});
+ watcher.on('text',e=>seen.push(e.text));
+ await watcher.capture('helper',{reader:true,hwnd:'123',x:4,y:5},0);
+ assert.deepEqual(seen,['I called']);assert.deepEqual(calls,['uia','copy','uia']);
+});
+test('a new selection interrupts a stalled UIA read without waiting for its timeout',async()=>{
+ const gate=deferred(),seen=[];
+ const watcher=new SelectionWatcher({read:async(_exe,[mode,hwnd],_timeout,signal)=>{
+  assert.equal(mode,'uia');
+  if(hwnd==='1'){signal?.addEventListener('abort',()=>gate.resolve({text:'old'}));return gate.promise;}
+  return {text:'new'};
+ }});
+ watcher.on('text',e=>seen.push(e.text));
+ const first=watcher.capture('helper',{reader:true,hwnd:'1',x:4,y:5},0);
+ const second=watcher.capture('helper',{reader:true,hwnd:'2',x:4,y:5},0);
+ try{await new Promise(r=>setImmediate(r));assert.deepEqual(seen,['new']);}
+ finally{gate.resolve({text:'old'});await Promise.all([first,second]);}
+});
+test('a newer selection waits for clipboard restoration and suppresses the old retry',async()=>{
+ const copying=deferred(),restore=deferred(),seen=[],calls=[];
+ const watcher=new SelectionWatcher({read:async(_exe,[mode,hwnd])=>{
+  calls.push([mode,hwnd]);if(hwnd==='2')return {text:'new'};
+  if(mode==='uia')return {};
+  copying.resolve();return restore.promise;
+ }});
+ watcher.on('text',e=>seen.push(e.text));
+ const first=watcher.capture('helper',{reader:true,hwnd:'1',x:4,y:5},0);
+ await copying.promise;
+ const second=watcher.capture('helper',{reader:true,hwnd:'2',x:4,y:5},0);
+ assert.equal(calls.length,2);restore.resolve({retryable:true});
+ await Promise.all([first,second]);await new Promise(r=>setImmediate(r));
+ assert.deepEqual(seen,['new']);assert.deepEqual(calls,[['uia','1'],['copy','1'],['uia','2']]);
+});
+test('configured translation uses the selected model without a discovery round trip',async()=>{
+ let lookups=0,sent;
+ const bot=setup({configure(){},cancel(){},async models(){lookups++;throw Error('offline');},async chat({model}){sent=model;return {text:'门廊'};}});
+ bot.config={...config,connectionConfigured:true};bot.setEnabled(true);
+ await bot.translate('porch',{x:0,y:0});
+ assert.equal(bot.state.text,'门廊');assert.equal(lookups,0);assert.equal(sent,'qwen-test');
+});
 test('a previous UIA timeout does not suppress the next selection in the same reader',async()=>{
  let reads=0;
  const watcher=new SelectionWatcher({read:async(_exe,args)=>{
@@ -166,6 +228,57 @@ test('a previous UIA timeout does not suppress the next selection in the same re
  await watcher.capture('helper',event,0);
  await watcher.capture('helper',event,0);
  assert.deepEqual(texts,['I called']);
+});
+test('only current unprotected WPS failures offer a manual fallback and never send text',async()=>{
+ let result={};
+ const watcher=new SelectionWatcher({read:async(_exe,args)=>{
+  if(args[0]==='uia')return result;
+  throw Error('timeout');
+ }});
+ const event={hwnd:'123',x:14,y:22,reader:true};
+ const missed=[],texts=[];
+ watcher.on('unreadable',point=>missed.push(point));watcher.on('text',event=>texts.push(event.text));
+ await watcher.capture('helper',{...event,reader:false},0);
+ for(result of [{blocked:true},{skipped:true}])await watcher.capture('helper',event,0);
+ assert.deepEqual(missed,[]);
+ result={};await watcher.capture('helper',event,0);
+ assert.deepEqual(missed,[{x:14,y:22}]);assert.deepEqual(texts,[]);
+ const gate=deferred(),started=deferred();
+ watcher.read=async(_exe,args)=>{if(args[0]==='uia')return {};started.resolve();return gate.promise;};
+ const stale=watcher.capture('helper',event,0);await started.promise;watcher.stop();gate.resolve({});await stale;
+ assert.equal(missed.length,1);
+});
+test('an unreadable WPS selection preserves a pending page, with no implicit OCR or translation',async()=>{
+ const calls=[],points=[];
+ const bot=setup({configure(){},cancel(){},async models(){return {models:['qwen-test']};},async chat({messages}){
+  calls.push(JSON.parse(messages[0].content).source);return {text:'译文'};
+ }});
+ bot.display=point=>points.push(point);
+ const point={x:30,y:40};
+ bot.setEnabled(true);bot.watcher.emit('unreadable',point);
+ assert.equal(bot.state.offerCapture,true);assert.equal(bot.state.phase,'error');assert.match(bot.state.error,/WPS/);
+ assert.deepEqual(points,[point]);assert.deepEqual(calls,[]);
+ await bot.acceptSelection({text:'I called',...point},'ocr');
+ assert.equal(bot.state.offerCapture,false);
+ bot.setContinuation(true);bot.watcher.emit('unreadable',point);
+ assert.equal(bot.state.source,'I called');assert.ok(bot.state.awaitingContinuation&&bot.state.offerCapture);
+ assert.match(bot.state.error,/保留上页/);assert.deepEqual(calls,['I called']);
+ await bot.acceptSelection({text:'x'.repeat(4000),...point},'ocr');
+ assert.match(bot.state.error,/4000/);assert.equal(bot.state.source,'I called');assert.equal(bot.state.offerCapture,true);
+ await bot.acceptSelection({text:'the sheriff.',...point},'ocr');
+ assert.deepEqual(calls,['I called','I called the sheriff.']);
+ assert.equal(bot.state.awaitingContinuation,false);assert.equal(bot.state.offerCapture,false);
+ bot.setEnabled(false);bot.watcher.emit('unreadable',point);
+ assert.equal(bot.state.phase,'idle');
+});
+test('a selection dismissed during loading can immediately be selected again',async()=>{
+ let lookups=0;
+ const bot=setup({configure(){},cancel(){},async models(){if(++lookups===1)return new Promise(()=>{});return {models:['qwen-test']};},async chat(){return {text:'门廊'};}});
+ const event={text:'porch',x:11,y:22};
+ bot.setEnabled(true);const first=bot.acceptSelection(event);
+ await bot.acceptSelection(event);assert.equal(lookups,1);
+ bot.cancel();await Promise.all([first,bot.acceptSelection(event)]);
+ assert.equal(lookups,2);assert.equal(bot.state.phase,'done');assert.equal(bot.state.text,'门廊');
 });
 test('translation honors the independently configured endpoint and model',async()=>{
  let configured,used;

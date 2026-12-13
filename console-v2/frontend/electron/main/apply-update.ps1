@@ -452,11 +452,12 @@ function Complete-RollbackBackup([string]$Install, [string]$NewestBackup) {
 
 $planPath = [IO.Path]::GetFullPath($Plan)
 $stage = Split-Path -Parent $planPath
-$stageParent = Split-Path -Parent $stage
+$stageParent = (Get-Item -LiteralPath (Split-Path -Parent $stage)).FullName.TrimEnd('\')
 $tempRoots = @($env:TEMP, $env:TMP, [IO.Path]::GetTempPath()) | Where-Object { $_ }
 $validStage = $false
 foreach ($tempRoot in $tempRoots) {
-    if ([IO.Path]::GetFullPath($tempRoot).TrimEnd('\').Equals($stageParent, $comparison)) {
+    $tempDirectory = Get-Item -LiteralPath $tempRoot -ErrorAction SilentlyContinue
+    if ($tempDirectory -and $tempDirectory.FullName.TrimEnd('\').Equals($stageParent, $comparison)) {
         $validStage = $true
         break
     }

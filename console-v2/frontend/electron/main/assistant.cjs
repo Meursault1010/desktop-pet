@@ -79,6 +79,7 @@ class Assistant {
       }catch{signal?.throwIfAborted();}
     }
     if(revision!==this.configurationRevision)throw Error('模型服务已更改，请重新连接');
+    if(!response&&localDefault)throw new Error('本机未找到聊天模型，请到「AI 助手 → 模型配置」下载内置 Qwen，或连接其他模型。');
     if(!response)throw new Error('未连接模型服务，请检查 AI 助手中的模型服务设置，并确认服务已经启动。');
     // Some OpenAI-compatible cloud gateways intentionally omit GET /models.
     // A saved model name is enough to use their chat endpoint.

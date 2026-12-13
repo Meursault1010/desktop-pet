@@ -34,10 +34,21 @@ function popupBounds(point,area,size={width:420,height:360}){
 class Translation {
  constructor({config,exclude,suppressClipboard,display,changed=()=>{},watcher,engine}={}){
   this.config=config;this.display=display;this.changed=changed;this.engine=engine;this.createEngine=()=>engine?this.engine:new Assistant({systemPrompt:SYSTEM});this.requestTimeout=45000;this.generation=0;this.enabled=false;
-  this.state={enabled:false,phase:'idle',source:'',text:'',error:'',target:'',method:'',awaitingContinuation:false};
+  this.state={enabled:false,phase:'idle',source:'',text:'',error:'',target:'',method:'',awaitingContinuation:false,offerCapture:false,readingNext:false};
   this.watcher=watcher||new SelectionWatcher({exclude,suppressClipboard});
   this.watcher.on('text',event=>{if(this.enabled)void this.acceptSelection(event);});
-  this.watcher.on('unavailable',()=>{this.enabled=false;this.cancel();this.releaseContinuationModel();this.update({enabled:false,awaitingContinuation:false,error:'系统取词已停止，请重新开启；也可使用 OCR 框选。'});});
+  this.watcher.on('unreadable',point=>{
+   if(!this.enabled||this.state.readingNext)return;
+   if(this.state.awaitingContinuation){
+    this.update({offerCapture:true,error:'已保留上页原文。请重新划选或框选下一页的文字。'});
+    return;
+   }
+   this.cancel();this.point=point;
+   this.update({phase:'error',method:'selection',source:'',text:'',target:'',offerCapture:true,
+    error:'未读到 WPS 选区。请重划或框选文字。'});
+   this.display(point);
+  });
+  this.watcher.on('unavailable',()=>{this.enabled=false;this.cancel();this.releaseContinuationModel();this.update({enabled:false,awaitingContinuation:false,offerCapture:false,readingNext:false,error:'系统取词已停止，请重新开启；也可使用 OCR 框选。'});});
  }
  snapshot(){return {...this.state,enabled:this.enabled};}
  update(value){Object.assign(this.state,value);this.changed(this.snapshot());}
@@ -55,13 +66,13 @@ class Translation {
   if(enabled&&this.state.phase!=='done'){
    this.cancel();this.update({awaitingContinuation:true,phase:'idle',error:''});return;
   }
-  this.update({awaitingContinuation:enabled,error:''});
+  this.update({awaitingContinuation:enabled,error:'',offerCapture:false,readingNext:false});
  }
  async acceptSelection(event,method='selection'){
   if(!this.state.awaitingContinuation)return this.translate(event.text,event,method);
   const next=event.text.trim();if(!next)return;
   const source=joinSelection(this.state.source,next);
-  if(source.length>4000){this.update({error:'两段合计超过 4000 字符，请缩小下一段选区后重试。'});return;}
+  if(source.length>4000){this.update({error:'合计超过 4000 字符。已保留上页原文，请缩小下一段选区。',offerCapture:method==='ocr',readingNext:false});return;}
   this.setContinuation(false);
   return this.translate(source,event,method);
  }
@@ -69,17 +80,17 @@ class Translation {
   if(typeof value!=='boolean')throw Error('翻译开关值无效');
   if(value===this.enabled)return this.snapshot();
   if(value){this.watcher.start();this.enabled=true;this.update({enabled:true,error:''});}
-  else{this.enabled=false;this.watcher.stop();this.cancel();this.releaseContinuationModel();this.update({enabled:false,phase:'idle',source:'',text:'',error:'',awaitingContinuation:false});}
+  else{this.enabled=false;this.watcher.stop();this.cancel();this.releaseContinuationModel();this.update({enabled:false,phase:'idle',source:'',text:'',error:'',awaitingContinuation:false,offerCapture:false,readingNext:false});}
   return this.snapshot();
  }
  cancel(){this.generation++;this.request?.abort();this.engine?.cancel();}
  async translate(source,point,method='selection',options={}){
   if(!this.enabled||typeof source!=='string'||!source.trim())return;
   source=source.trim();const now=Date.now();
-  if(method==='selection'&&!options.keepWindow&&this.state.phase==='loading'&&source===this.lastText&&now-this.lastAt<1000)return;
+  if(method==='selection'&&!options.keepWindow&&this.request&&!this.request.signal.aborted&&this.state.phase==='loading'&&source===this.lastText&&now-this.lastAt<1000)return;
   this.lastText=source;this.lastAt=now;
   this.cancel();const generation=this.generation;
-  this.point=point;this.update({source:source.slice(0,4000),text:'',error:'',target:targetLanguage(source),method,phase:'loading'});if(!options.keepWindow)this.display(point);
+  this.point=point;this.update({source:source.slice(0,4000),text:'',error:'',target:targetLanguage(source),method,phase:'loading',offerCapture:false});if(!options.keepWindow)this.display(point);
   if(source.length>4000){this.update({phase:'error',error:'选中文字超过 4000 字符，请缩小选区后重试。'});return;}
   const request=new AbortController();this.request=request;
   const signal=request.signal;
@@ -93,9 +104,15 @@ class Translation {
    const allowance=this.config.startupAllowance?.(active.value.endpoint)||0;
    if(allowance){clearTimeout(timer);timer=timeout(allowance+this.requestTimeout);}
    engine.configure(active);const work=(async()=>{
-    const available=await engine.models(signal);if(signal.aborted)return;
-    if(allowance){clearTimeout(timer);timer=timeout(this.requestTimeout);}
-    const model=available.models.includes(active.value.model)?active.value.model:available.models.find(id=>/qwen/i.test(id))||available.models[0];
+    // A saved model ID already identifies the chat endpoint. Assistant.chat
+    // still starts the local runtime and checks readiness before sending.
+    const preferred=active.value.model;
+    let model=active.connectionConfigured===true&&typeof preferred==='string'&&preferred.trim()&&preferred.length<=300&&!/embed/i.test(preferred)?preferred:null;
+    if(!model){
+     const available=await engine.models(signal);if(signal.aborted)return;
+     if(allowance){clearTimeout(timer);timer=timeout(this.requestTimeout);}
+     model=available.models.includes(preferred)?preferred:available.models.find(id=>/qwen/i.test(id))||available.models[0];
+    }
     if(!model)throw Error('请先在本地服务加载聊天模型。');
     const target=this.state.target;
     const original=comparableText(source),allowUnchanged=canStayUnchanged(source);

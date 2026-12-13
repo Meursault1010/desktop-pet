@@ -31,9 +31,13 @@ const {discoverLocalServices}=require('./local-services.cjs');
 const {LocalModel,ENDPOINT:LOCAL_ENDPOINT,MODEL:LOCAL_MODEL,START_TIMEOUT:LOCAL_START_TIMEOUT}=require('./local-model.cjs');
 let localModel;
 let builtinParts,builtinTask,builtinError='';
+let builtinActivity='',builtinPercent=0,builtinCancel;
 const modelImportAbort=new AbortController();
 function builtinSnapshot(){
-  return {...modelConfig.snapshot(),builtinImporting:!!builtinTask,builtinImportError:builtinError};
+  return {...modelConfig.snapshot(),builtinImporting:!!builtinTask,builtinImportError:builtinError,
+    builtinStatus:{file:localModel.fileState,canInstall:!!builtinParts,activity:builtinActivity||(localModel.starting?'starting':''),
+      percent:builtinPercent,running:!!localModel.child&&!localModel.starting&&!localModel.stoppingChild,
+      error:modelConfig.builtinEnabled?localModel.lastError||'':''}};
 }
 function defaultLocalConnection(){
   return !modelConfig.configUnavailable&&!modelConfig.connectionConfigured&&!modelConfig.key
@@ -50,6 +54,7 @@ async function enableBuiltin(){
       await modelConfig.set({endpoint:LOCAL_ENDPOINT,model:LOCAL_MODEL});
       assistant.configure(modelConfig);
     }
+    if(modelConfig.value.endpoint===LOCAL_ENDPOINT)send('yuki:builtin-model-changed');
   }catch(error){
     await modelConfig.setBuiltinEnabled(false);
     await localModel.stop();
@@ -60,17 +65,38 @@ function downloadedModelParts(){
   return [path.dirname(process.execPath),path.dirname(path.dirname(process.execPath)),app.getPath('downloads')]
     .reduce((found,folder)=>found||builtinParts.find(folder),null);
 }
+function prepareBuiltin(action,files){
+  const controller=new AbortController();
+  const signal=AbortSignal.any([modelImportAbort.signal,controller.signal]);
+  builtinCancel=controller;
+  builtinError='';builtinActivity=action;builtinPercent=0;
+  const progress=(done,total)=>{builtinPercent=Math.floor(done*100/total);};
+  builtinTask=(async()=>{
+    if(action==='verify'){
+      await builtinParts.verify(signal,progress);
+      return;
+    }
+    await builtinParts.install(files,signal,progress);
+    signal.throwIfAborted();
+    builtinCancel=undefined;
+    // Automatically select the model only on an unconfigured connection.
+    if(action!=='auto'||defaultLocalConnection()){
+      builtinActivity='starting';
+      await enableBuiltin();
+    }
+  })().catch(error=>{
+    if(!quitting&&!controller.signal.aborted){
+      builtinError=error.message;
+      log('内置模型安装：'+error.message);
+    }
+  }).finally(()=>{builtinTask=undefined;builtinActivity='';builtinCancel=undefined;});
+}
 function autoImportBuiltin(){
-  if(!builtinParts||localModel.available)return;
+  if(!builtinParts||localModel.fileState!=='missing')return;
   let files;
   try{files=downloadedModelParts();}catch(error){log('查找本地模型分卷：'+error.message);return;}
   if(!files)return;
-  builtinTask=(async()=>{
-    await builtinParts.install(files,modelImportAbort.signal);
-    if(defaultLocalConnection())await enableBuiltin();
-  })().catch(error=>{
-    if(!quitting){builtinError=error.message;log('内置模型安装：'+error.message);}
-  }).finally(()=>{builtinTask=undefined;});
+  prepareBuiltin('auto',files);
 }
 const {QuickChat}=require('./quick-chat.cjs');
 const quickChat=new QuickChat(assistant, payload=>sidecar.request('speech_update',payload));
@@ -165,7 +191,7 @@ function waitForExitAnimation(){
     sidecar.request('prepare_exit',{}).catch(finish);
   });
 }
-async function stopAndQuit(){
+async function stopAndQuit({updating=false}={}){
   if(exitWork)return exitWork;
   quitting=true;
   updater?.stop();
@@ -175,7 +201,9 @@ async function stopAndQuit(){
   assistant.cancel();
   quickChat.cancel();
   exitWork=(async()=>{
-    await waitForExitAnimation();setAvatarIconState('frozen');await desktopShortcutWork;globalShortcut.unregisterAll();
+    // An update has a bounded switch window. Normal exits keep the full walk animation.
+    if(!updating)await waitForExitAnimation();
+    setAvatarIconState('frozen');await desktopShortcutWork;globalShortcut.unregisterAll();
     clearTimeout(notificationTimer);notificationWindow?.destroy();notificationWindow=null;
     timers?.stop();translation?.stop();translationWindows?.stop();desktopServices?.stop();
     const results=await Promise.allSettled([sidecar?.stop(),localModel?.stop(),builtinTask]);
@@ -230,6 +258,36 @@ function configureIpc(){
   });
   ipcMain.handle('yuki:workbench-todo-change',(event,change)=>{guard(event);return timers.changeTodo(change);});
   let builtinChanging=false;
+  ipcMain.handle('yuki:builtin-model-action',async(event,action)=>{
+    guard(event);
+    if(action==='cancel'){
+      builtinCancel?.abort();
+      return builtinSnapshot();
+    }
+    if(!['verify','download','import'].includes(action))throw Error('不支持该模型操作');
+    if(builtinChanging||builtinTask||localModel.starting)throw Error('内置模型正在准备，请稍候');
+    if(!builtinParts)throw Error('未找到有效的模型清单，请使用最新安装程序修复 Yuki。');
+    const state=localModel.fileState;
+    if(action==='verify'){
+      if(!localModel.available)throw Error(localModel.fileError);
+      prepareBuiltin(action);
+      return builtinSnapshot();
+    }
+    if(!['missing','corrupt'].includes(state))throw Error(localModel.fileError||'模型已存在，请先校验文件。');
+    if(localModel.child)throw Error('请先到「设置 → 通用」关闭内置模型，再修复文件。');
+    builtinChanging=true;
+    try{
+      let files;
+      if(action==='import'){
+        const choice=await dialog.showOpenDialog(window,{title:'选择同一版本的 part01 和 part02 所在文件夹',defaultPath:app.getPath('downloads'),properties:['openDirectory']});
+        if(choice.canceled)return builtinSnapshot();
+        files=builtinParts.find(choice.filePaths[0]);
+        if(!files)throw Error('未找到当前版本的 part01 和 part02，请把两个分卷放在同一文件夹。');
+      }
+      prepareBuiltin(action,files);
+      return builtinSnapshot();
+    }finally{builtinChanging=false;}
+  });
   ipcMain.handle('yuki:builtin-model-set',async(event,enabled)=>{
     guard(event);
     if(typeof enabled!=='boolean')throw Error('内置模型开关无效');
@@ -241,8 +299,11 @@ function configureIpc(){
         await modelConfig.setBuiltinEnabled(false);
         if(modelConfig.value.endpoint===LOCAL_ENDPOINT){assistant.cancel();quickChat.cancel();translation?.cancel();}
         await localModel.stop();
+        if(modelConfig.value.endpoint===LOCAL_ENDPOINT)send('yuki:builtin-model-changed');
       }else{
         if(!localModel.available&&builtinParts){
+          if(!['missing','corrupt'].includes(localModel.fileState))throw Error(localModel.fileError);
+          if(localModel.child)throw Error('请先关闭内置模型，再修复文件。');
           let files=downloadedModelParts();
           if(!files){
             const choice=await dialog.showOpenDialog(window,{title:'选择两个本地模型分卷所在的文件夹',defaultPath:app.getPath('downloads'),properties:['openDirectory']});
@@ -250,7 +311,8 @@ function configureIpc(){
             files=builtinParts.find(choice.filePaths[0]);
             if(!files)throw Error('这个文件夹没有当前版本的两个模型分卷。请把 part01 和 part02 放在一起后重试。');
           }
-          await builtinParts.install(files,modelImportAbort.signal);
+          prepareBuiltin('import',files);
+          return builtinSnapshot();
         }
         await enableBuiltin();
       }
@@ -289,10 +351,30 @@ function configureIpc(){
   ipcMain.handle('yuki:conversation-store',(event,input)=>{guard(event);if(!input||typeof input!=='object'||Array.isArray(input))throw Error('这段对话已达到本机保存上限，请新建对话后继续。');return conversations.store(input.id,input.messages,input);});
   ipcMain.handle('yuki:conversation-new',event=>{guard(event);return conversations.create();});
   ipcMain.handle('yuki:conversation-open',(event,id)=>{guard(event);return conversations.open(id);});
+  ipcMain.handle('yuki:conversation-export',async(event,id)=>{
+    guard(event);
+    const text=await conversations.export(id);
+    const result=await dialog.showSaveDialog(window,{
+      title:'导出这段对话的文字（不含附件）',defaultPath:'Yuki-对话.txt',filters:[{name:'文本文档',extensions:['txt']}]
+    });
+    if(result.canceled||!result.filePath)return false;
+    if(path.extname(result.filePath).toLowerCase()!=='.txt')throw Error('请保存为 .txt 文本文件。');
+    try{await fs.promises.writeFile(result.filePath,'\uFEFF'+text,'utf8');}
+    catch{throw Error('无法导出对话，请检查文件权限或选择其他位置。');}
+    return true;
+  });
   ipcMain.handle('yuki:conversation-rename',(event,input)=>{guard(event);if(!input||typeof input!=='object'||Array.isArray(input))throw Error('会话参数无效');return conversations.rename(input.id,input.title);});
-  ipcMain.handle('yuki:conversation-delete',(event,id)=>{guard(event);return conversations.remove(id);});
-  ipcMain.handle('yuki:conversations-clear',event=>{guard(event);return conversations.clear();});
-  ipcMain.handle('yuki:conversations-persistence',(event,enabled)=>{guard(event);return conversations.setPersistence(enabled===true);});
+  ipcMain.handle('yuki:conversation-delete',async(event,id)=>{
+    guard(event);
+    const result=await dialog.showMessageBox(window,{type:'warning',message:'删除这段对话？',detail:'此操作无法撤销。已导出的文本文件会保留。',buttons:['取消','删除'],defaultId:0,cancelId:0});
+    return result.response===1?conversations.remove(id):conversations.snapshot();
+  });
+  ipcMain.handle('yuki:conversations-clear',async event=>{
+    guard(event);
+    const result=await dialog.showMessageBox(window,{type:'warning',message:'清空全部对话和归档？',detail:'将永久删除工作台的所有对话，包括已归档的记录。独立设置的人设、记忆及已导出的文本会保留。',buttons:['取消','全部清空'],defaultId:0,cancelId:0});
+    return result.response===1?conversations.clear():conversations.snapshot();
+  });
+  ipcMain.handle('yuki:conversations-persistence',(event,enabled)=>{guard(event);return conversations.setPersistence(enabled);});
   ipcMain.handle('yuki:ai-attach',async event=>{guard(event);
     if(assistant.active)throw Error('请等待回复结束后添加附件');
     const result=await dialog.showOpenDialog(window,{title:'添加图片或文档',properties:['openFile','multiSelections'],filters:[{name:'图片与文档',extensions:['png','jpg','jpeg','webp','pdf','docx','txt','md','csv','json','log']}]});
@@ -469,14 +551,17 @@ else {
     updater=new Updater({
       app, log, enabled:app.isPackaged && process.platform==='win32' && process.arch==='x64' && !smoke,
       setupInstall,
-      changed:value=>send('yuki:update-status',value), quit:()=>void stopAndQuit(),
+      changed:value=>send('yuki:update-status',value), quit:()=>void stopAndQuit({updating:true}),
     });
     sidecar=new Sidecar(backendOptions());
     modelConfig=new ModelConfig(path.join(app.getPath('userData'),'model.json'),safeStorage);
     await modelConfig.ready;
     localModel=new LocalModel({root:app.isPackaged?path.join(process.resourcesPath,'local-model/qwen'):path.resolve(__dirname,'../../../../local-model/qwen'),modelFile:installedModel,log});
     if(app.isPackaged&&!smoke&&fs.existsSync(path.join(path.dirname(process.execPath),'release-manifest.json'))){
-      try{builtinParts=require('./model-parts.cjs').modelParts(path.dirname(process.execPath),app.getVersion(),installedModel);}
+      try{
+        builtinParts=require('./model-parts.cjs').modelParts(path.dirname(process.execPath),app.getVersion(),installedModel);
+        localModel.inspectFile=builtinParts.status;
+      }
       catch(error){log('读取内置模型清单：'+error.message);}
     }
     // Adopt the bundled model for the old default local connection; retain explicitly selected services.
@@ -490,8 +575,13 @@ else {
     if(modelConfig.builtinEnabled&&localModel.available&&defaultLocalConnection())await modelConfig.set({endpoint:LOCAL_ENDPOINT,model:LOCAL_MODEL});
     localModel.setIdleUnload(modelConfig.builtinIdleUnload);
     modelConfig.acquireModel=endpoint=>endpoint===LOCAL_ENDPOINT?localModel.acquire():undefined;
-    modelConfig.ensureReady=(endpoint,signal)=>endpoint===LOCAL_ENDPOINT?(modelConfig.builtinEnabled?localModel.waitUntilReady(signal):Promise.reject(Error('内置模型已关闭。请在设置 → 通用中开启，或选用其他模型。'))):Promise.resolve();
-    modelConfig.startupAllowance=endpoint=>endpoint===LOCAL_ENDPOINT&&modelConfig.builtinEnabled&&modelConfig.builtinIdleUnload&&(!localModel.child||localModel.starting||localModel.stoppingChild)?LOCAL_START_TIMEOUT:0;
+    modelConfig.ensureReady=async(endpoint,signal)=>{
+      if(endpoint!==LOCAL_ENDPOINT)return;
+      if(builtinTask&&!['verify','starting'].includes(builtinActivity))throw Error('内置模型正在安装，请在「AI 助手 → 模型配置」查看进度，完成后重试。');
+      if(!modelConfig.builtinEnabled)throw Error(localModel.fileError||'内置模型已关闭，请在「AI 助手 → 模型配置」启用或选用其他模型。');
+      return localModel.waitUntilReady(signal);
+    };
+    modelConfig.startupAllowance=endpoint=>endpoint===LOCAL_ENDPOINT&&modelConfig.builtinEnabled&&(!localModel.child||localModel.starting||localModel.stoppingChild)?LOCAL_START_TIMEOUT:0;
     if(modelConfig.builtinEnabled&&!modelConfig.builtinIdleUnload&&modelConfig.value.endpoint===LOCAL_ENDPOINT)void localModel.ensure().catch(error=>log('本地 Qwen：'+error.message));
     const {WorkbenchConfig}=require('./workbench-config.cjs');workbenchConfig=new WorkbenchConfig(path.join(app.getPath('userData'),'workbench.json'));
     conversations=await Conversations.loadAsync(path.join(app.getPath('userData'),'conversations.json'),{log});

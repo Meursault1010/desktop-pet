@@ -24,6 +24,7 @@ function isLocalEndpoint(endpoint:string){
 }
 function connectionError(value:unknown,endpoint:string){
   const raw=readableError(value),lower=raw.toLowerCase();
+  if(/内置|Qwen|本机未找到聊天模型/.test(raw))return raw;
   if(/模型服务返回\s*401|\b401\b/.test(raw))return `连接失败：服务拒绝了 API 密钥（401）。请检查密钥是否正确、是否已过期，以及它是否属于 ${endpoint}。`;
   if(/模型服务返回\s*403|\b403\b/.test(raw))return `连接失败：服务禁止访问（403）。请确认账号有权使用这个服务或模型。`;
   if(/模型服务返回\s*404|\b404\b/.test(raw))return `连接失败：找不到这个服务地址（404）。请检查地址是否包含正确的 /v1，或确认模型服务是否支持 OpenAI 兼容接口。`;
@@ -105,12 +106,17 @@ export function AssistantWorkspace({lyric=workbenchLyrics[0],active:visible=true
   const active=useRef(''),end=useRef<HTMLDivElement>(null),mounted=useRef(true);
   const supported=!!host?.aiModels;
   const [snapshot,setSnapshot]=useState<ConversationSnapshot|null>(null),[renaming,setRenaming]=useState(''),[renameValue,setRenameValue]=useState('');
+  const [archiveOpen,setArchiveOpen]=useState(false),[archiveLimit,setArchiveLimit]=useState(20);
+  const [historyPending,setHistoryPending]=useState(false),[historyNotice,setHistoryNotice]=useState('');
   const activeId=useRef('');
   const stored=!!host?.conversations&&!!host?.conversationStore;
+  const historyBusy=busy||historyPending||attachmentChecking||(stored&&!snapshot);
   const persistenceLabel=!supported?'当前环境不可用':!stored?'会话记录不可用':snapshot?.persistence===false?'仅保留在本次运行':snapshot?'保存在本机':'正在读取';
   function apply(value:ConversationSnapshot|null){
     if(!value)return;
     setAttachmentReview(null);
+    setHistoryNotice('');
+    if(!value.archive?.length)setArchiveOpen(false);
     setSnapshot(value);activeId.current=value.activeId;setRetry(null);
     session=storedMessages(value);if(mounted.current){setMessages(session);setStick(true);}
   }
@@ -123,16 +129,31 @@ export function AssistantWorkspace({lyric=workbenchLyrics[0],active:visible=true
   async function persist(next:Turn[]){
     session=next;if(mounted.current)setMessages(next);
     if(!host?.conversationStore)return;
-    try{const value=await host.conversationStore({id:activeId.current,messages:toStored(next)});if(value){setSnapshot(value);activeId.current=value.activeId;}}
+    setHistoryPending(true);setHistoryNotice('');
+    try{
+      const value=await host.conversationStore({id:activeId.current,messages:toStored(next)});
+      if(value){
+        setSnapshot(value);activeId.current=value.activeId;
+        if(value.messages.length<next.length){
+          session=next.slice(next.length-value.messages.length);setMessages(session);
+          setHistoryNotice('较早消息已移到归档，可在历史对话中查看。');
+        }
+      }
+    }
     catch(e){if(mounted.current)setError(readableError(e));}
+    finally{setHistoryPending(false);}
   }
   async function newConversation(){
     if(!host?.conversationNew){session=[];setMessages([]);setError('');return;}
-    setError('');try{apply(await host.conversationNew());}catch(e){setError(readableError(e));}
+    setHistoryPending(true);setError('');
+    try{apply(await host.conversationNew());setArchiveOpen(false);}catch(e){setError(readableError(e));}
+    finally{setHistoryPending(false);}
   }
   async function openConversation(id:string){
     if(!host?.conversationOpen||id===activeId.current)return;
-    setError('');try{apply(await host.conversationOpen(id));}catch(e){setError(readableError(e));}
+    setHistoryPending(true);setError('');
+    try{apply(await host.conversationOpen(id));setArchiveOpen(false);}catch(e){setError(readableError(e));}
+    finally{setHistoryPending(false);}
   }
   async function renameConversation(id:string,value:string){
     if(!host?.conversationRename||!value.trim())return;
@@ -142,17 +163,27 @@ export function AssistantWorkspace({lyric=workbenchLyrics[0],active:visible=true
   }
   async function deleteConversation(id:string){
     if(!host?.conversationDelete)return;
-    setError('');try{apply(await host.conversationDelete(id));}catch(e){setError(readableError(e));}
+    setHistoryPending(true);setError('');
+    try{
+      const value=await host.conversationDelete(id);
+      if(value.activeId!==activeId.current)apply(value);
+      else{setSnapshot(value);if(!value.archive?.length)setArchiveOpen(false);}
+    }catch(e){setError(readableError(e));}
+    finally{setHistoryPending(false);}
   }
   async function clearConversations(){
     if(!host?.conversationsClear){session=[];setMessages([]);setError('');return;}
-    setError('');try{apply(await host.conversationsClear());}catch(e){setError(readableError(e));}
-  }
-  async function setPersistence(enabled:boolean){
-    if(!host?.conversationsPersistence)return;
-    setError('');
-    try{const next=await host.conversationsPersistence(enabled);if(next)setSnapshot(next);}
+    setHistoryPending(true);setError('');
+    try{const value=await host.conversationsClear();if(value.activeId!==activeId.current)apply(value);}
     catch(e){setError(readableError(e));}
+    finally{setHistoryPending(false);}
+  }
+  async function exportConversation(id:string){
+    if(!host?.conversationExport)return;
+    setHistoryPending(true);setHistoryNotice('');
+    try{if(await host.conversationExport(id))setHistoryNotice('对话已导出为文本。');}
+    catch(e){setHistoryNotice(readableError(e));}
+    finally{setHistoryPending(false);}
   }
   async function connect(){
     if(!host?.aiModels)return;
@@ -184,6 +215,7 @@ export function AssistantWorkspace({lyric=workbenchLyrics[0],active:visible=true
     return ()=>{mounted.current=false;unsubscribe?.();if(active.current)void host?.aiCancel?.();};
   },[]);
   useEffect(()=>{void connect();},[connectionRevision]);
+  useEffect(()=>host?.onBuiltinModelChanged?.(()=>{if(!active.current)void connect();}),[]);
   const savesLocalSelection=isLocalEndpoint(endpoint)&&!!host?.aiLocalModelSelect;
   async function selectModel(id:string){
     if(id===model&&(!savesLocalSelection||id===modelConfig?.model&&endpoint===modelConfig.endpoint))return;
@@ -225,8 +257,8 @@ export function AssistantWorkspace({lyric=workbenchLyrics[0],active:visible=true
     const atBottom=el.scrollHeight-el.scrollTop-el.clientHeight<80;
     if(atBottom!==stick)setStick(atBottom);
   }
-  const modelReady=!!model&&supported&&!connecting&&!savingModel;
-  const live=useRef({model,busy,modelReady});live.current={model,busy,modelReady};
+  const modelReady=!!model&&supported&&!connecting&&!savingModel&&!historyPending&&(!stored||!!snapshot);
+  const live=useRef({model,busy:historyBusy,modelReady});live.current={model,busy:historyBusy,modelReady};
   async function requestReply(history:Turn[],attachmentApproval?:string,omittedIds:string[]=[]){
     if(!host?.aiChat||!live.current.model)throw new Error('请先连接模型服务');
     const id=crypto.randomUUID();active.current=id;
@@ -309,21 +341,34 @@ export function AssistantWorkspace({lyric=workbenchLyrics[0],active:visible=true
     if(retry.kind==='send')void send();else void regenerate(retry.id);
   }
   const activeTitle=snapshot?.sessions.find(item=>item.id===snapshot.activeId)?.title;
+  const archive=snapshot?.archive||[];
+  const visibleSessions=archiveOpen?archive.slice(0,archiveLimit):snapshot?.sessions;
   const history=<>
     <button type="button" className="assistant-history-scrim" aria-label="关闭历史对话" onClick={()=>setHistoryOpen(false)}/>
     <aside ref={historyPanelRef} id="assistant-history-panel" className={'assistant-history'+(historyOpen?' is-open':'')} aria-label="历史对话">
-      <div className="assistant-history-head"><span>最近对话</span><button type="button" className="icon-button" aria-label="新对话" title="新建一段独立对话；当前对话会保留在历史列表中。" disabled={busy} onClick={()=>{void newConversation();setHistoryOpen(false);}}><Plus size={17}/></button></div>
-      <div className="assistant-history-list">
-        {stored&&snapshot?.sessions.map(item=><div className={'assistant-history-item'+(item.id===snapshot.activeId?' selected':'')} key={item.id}>
+      <div className="assistant-history-head">
+        <span>{archiveOpen?'已归档':'最近对话'}</span>
+        {!!archive.length&&<button className="assistant-archive-link" type="button" aria-pressed={archiveOpen} title="较早的对话和长对话的前篇会自动归档。点击归档中的对话即可恢复到最近列表。" onClick={()=>{setArchiveOpen(!archiveOpen);setArchiveLimit(20);setHistoryNotice('');}}>{archiveOpen?'返回最近':`归档 ${archive.length}`}</button>}
+        <button type="button" className="icon-button" aria-label="新对话" title="新建一段独立对话，最近 20 段之外的旧对话会自动归档。" disabled={historyBusy} onClick={()=>{void newConversation();setHistoryOpen(false);}}><Plus size={17}/></button>
+      </div>
+      <div className="assistant-history-list" key={archiveOpen?'archive':'recent'}>
+        {stored&&snapshot&&visibleSessions?.map(item=><div className={'assistant-history-item'+(item.id===snapshot.activeId?' selected':'')} key={item.id}>
           {renaming===item.id
             ?<input className="chat-session-edit" aria-label="对话标题" autoFocus value={renameValue} maxLength={40} onChange={e=>setRenameValue(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();void renameConversation(item.id,renameValue);}if(e.key==='Escape')setRenaming('');}} onBlur={()=>void renameConversation(item.id,renameValue)}/>
-            :<button type="button" className="assistant-history-select" aria-current={item.id===snapshot.activeId?'page':undefined} onClick={()=>{void openConversation(item.id);setHistoryOpen(false);}} title={new Date(item.updatedAt).toLocaleString('zh-CN')}><span>{item.title}</span><small>{item.count} 条消息</small></button>}
-          <div className="assistant-history-actions"><button type="button" className="icon-button" aria-label="重命名对话" title="修改这段对话在历史列表中的标题，不会改动消息内容。" onClick={()=>{setRenaming(item.id);setRenameValue(item.title);}}><Pencil size={13}/></button><button type="button" className="icon-button" aria-label="删除对话" title="永久删除这段对话及其中的消息，无法撤销。" disabled={busy} onClick={()=>void deleteConversation(item.id)}><Trash2 size={13}/></button></div>
+            :<button type="button" className="assistant-history-select" disabled={historyBusy} aria-current={item.id===snapshot.activeId?'page':undefined} onClick={()=>{void openConversation(item.id);setHistoryOpen(false);}} title={(archiveOpen?'打开并恢复到最近对话 · ':'')+item.title+' · '+new Date(item.updatedAt).toLocaleString('zh-CN')}><span>{item.title}</span><small>{item.count} 条消息</small></button>}
+          <div className="assistant-history-actions">
+            {!archiveOpen&&<button type="button" className="icon-button" disabled={historyBusy} aria-label="重命名对话" title="修改这段对话在历史列表中的标题，不会改动消息内容。" onClick={()=>{setRenaming(item.id);setRenameValue(item.title);}}><Pencil size={13}/></button>}
+            <button type="button" className="icon-button" aria-label="删除对话" title="确认后会永久删除这段对话及其中的消息，无法撤销。" disabled={historyBusy} onClick={()=>void deleteConversation(item.id)}><Trash2 size={13}/></button>
+          </div>
         </div>)}
+        {archiveOpen&&archive.length>archiveLimit&&<button className="assistant-history-clear" type="button" onClick={()=>setArchiveLimit(n=>n+20)}>查看更多归档</button>}
         {!snapshot?.sessions.length&&<p className="assistant-history-empty">新对话会显示在这里。</p>}
       </div>
-      {(snapshot?.sessions.length||0)>1&&<button type="button" className="assistant-history-clear" disabled={busy} onClick={()=>void clearConversations()}>清空全部对话</button>}
-      <div className="assistant-history-foot">对话记录 · {persistenceLabel}</div>
+      <div className="assistant-history-tools">
+        {host?.conversationExport&&<button type="button" className="assistant-history-clear" title="将当前打开的对话保存为本机 TXT 文件，只包含标题和消息文字，不含附件。" disabled={historyBusy||!messages.length} onClick={()=>void exportConversation(activeId.current)}>导出当前</button>}
+        {!!(messages.length||archive.length||(snapshot?.sessions.length||0)>1)&&<button type="button" className="assistant-history-clear" title="确认后永久删除全部最近对话和归档，已导出的文本文件会保留。" disabled={historyBusy} onClick={()=>void clearConversations()}>清空全部对话</button>}
+      </div>
+      <div className="assistant-history-foot" role="status">{historyNotice||snapshot?.warning||'对话记录 · '+persistenceLabel}</div>
     </aside>
   </>;
   return <div className="assistant-workspace page-enter"><div className={'assistant-layout'+(historyOpen?' history-open':'')}>

@@ -17,7 +17,7 @@ function statusText(status: UpdateStatus) {
     case 'available': return ['发现新版本' + version, status.manual ? '请下载 Setup 并选择升级' :
       [status.incremental && '增量更新', formatSize(status.size)].filter(Boolean).join(' ')].filter(Boolean).join(' · ');
     case 'downloading': return status.progress === 100 ? '正在准备更新…' : '正在下载更新…';
-    case 'ready': return `新版${version} 已下载，校验完成后会自动重启`;
+    case 'ready': return `新版${version} 已下载并校验，点击「安装更新」后自动重启`;
     case 'installing':
       if (status.installStep === 'verifying') return '正在校验文件并准备新版…';
       if (status.installStep === 'preparing') return '正在处理模型和安装权限…';

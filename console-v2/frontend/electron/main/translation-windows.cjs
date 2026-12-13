@@ -10,10 +10,10 @@ class TranslationWindows {
   ipcMain.handle('yuki:translation-view',event=>{this.guard(event,this.popup);return translation.snapshot();});
   ipcMain.handle('yuki:translation-edit',async(event,source)=>{
    this.guard(event,this.popup);
-   if(translation.snapshot().awaitingContinuation)return translation.snapshot();
+   if(!this.popup.isVisible()||translation.snapshot().awaitingContinuation)return translation.snapshot();
    if(typeof source!=='string'||source.length>4000)throw Error('原文长度无效');
    const value=source.trim();
-   if(!value){translation.cancel();translation.update({source:'',text:'',error:'',target:'',phase:'idle'});return translation.snapshot();}
+   if(!value){translation.cancel();translation.update({source:'',text:'',error:'',target:'',phase:'idle',offerCapture:false});return translation.snapshot();}
    await translation.edit(value);return translation.snapshot();
   });
   ipcMain.handle('yuki:translation-gesture',(event,input)=>{
@@ -41,8 +41,15 @@ class TranslationWindows {
   ipcMain.handle('yuki:translation-control',async(event,name)=>{
    this.guard(event,this.popup);
    if(name==='close'){this.dismiss();return;}
+   if(name==='capture'){
+    if(!this.popup.isVisible()||!translation.snapshot().offerCapture)return;
+    try{await this.capture();}
+    catch(error){translation.update({error:String(error.message||error).slice(0,300)});}
+    return;
+   }
    if(name==='continue'){
     const {awaitingContinuation,phase}=translation.snapshot();
+    if(awaitingContinuation)this.cancelOCR();
     translation.setContinuation(!awaitingContinuation);
     if(awaitingContinuation&&phase==='idle')void translation.retry();
     return;
@@ -54,7 +61,7 @@ class TranslationWindows {
   ipcMain.handle('yuki:capture-image',event=>{this.guard(event,this.overlay);return {image:this.captureImage.toDataURL(),...this.captureImage.getSize()};});
   ipcMain.handle('yuki:capture-region',async(event,region)=>{
    this.guard(event,this.overlay);
-   if(region===null){this.closeOverlay();if(translation.snapshot().awaitingContinuation)this.restorePopup();return;}
+   if(region===null){const restore=this.restoreOnCancel;this.closeOverlay();if(restore&&this.shouldRestore())this.restorePopup();return;}
    if(!region||Object.keys(region).sort().join(',')!=='height,width,x,y'||!Object.values(region).every(Number.isFinite))throw Error('框选区域无效');
    const {x,y,width,height}=region,viewport=this.overlay.getContentBounds();
    if(x<0||y<0||width<5||height<5||x+width>viewport.width+1||y+height>viewport.height+1)throw Error('请框选屏幕内的文字区域');
@@ -65,27 +72,30 @@ class TranslationWindows {
    const pixels=image.getSize(),scale=Math.min(3,108/pixels.height,1600/pixels.width);
    if(scale>1)image=image.resize({width:Math.round(pixels.width*scale),height:Math.round(pixels.height*scale),quality:'best'});
    const point={x:viewport.x+x+width,y:viewport.y+y+height};
-   this.closeOverlay();const generation=++this.captureGeneration,translationGeneration=translation.generation;
+   this.closeOverlay();this.cancelOCR();
+   const request=new AbortController();this.ocrRequest=request;
+   const generation=++this.captureGeneration,translationGeneration=translation.generation;
    const waiting=translation.snapshot().awaitingContinuation;
    const current=()=>generation===this.captureGeneration&&translationGeneration===translation.generation&&translation.enabled;
    try{
-    if(waiting)translation.update({error:'正在识别下一页文字…'});
-    else{translation.update({source:'',text:'',error:'',method:'ocr',phase:'ocr',target:''});await this.show(point);}
+    if(waiting){translation.update({error:'',readingNext:true,offerCapture:false});this.restorePopup();}
+    else{translation.update({source:'',text:'',error:'',method:'ocr',phase:'ocr',target:'',offerCapture:false});await this.show(point);}
     if(!current())return;
-    const result=await ocr.recognize(image.toPNG(),{screenText:true});
+    const result=await ocr.recognize(image.toPNG(),{screenText:true,signal:request.signal});
     if(!current())return;
+    this.ocrRequest=null;
     await translation.acceptSelection({text:result.text,...point},'ocr');
-    if(translation.snapshot().awaitingContinuation)this.restorePopup();
    }catch(error){
     if(!current())return;
-    translation.update({...(waiting?{}:{phase:'error'}),error:String(error.message||error).slice(0,300)});
-    if(waiting)this.restorePopup();
-   }
+    translation.update({...(waiting?{}:{phase:'error'}),error:String(error.message||error).slice(0,300),offerCapture:true,readingNext:false});
+   }finally{if(this.ocrRequest===request)this.ocrRequest=null;}
   });
   this.captureGeneration=0;
   this.popupSize={width:420,height:360};
   this.onPointerDown=point=>this.dismissOutside(point);
+  this.onNewSelection=()=>this.cancelOCR();
   this.translation.watcher?.on('pointer-down',this.onPointerDown);
+  this.translation.watcher?.on('text',this.onNewSelection);
  }
  guard(event,window){if(!trusted(event,window))throw Error('拒绝未知页面的翻译请求');}
  async createPopup(){
@@ -144,7 +154,12 @@ class TranslationWindows {
   if(x<bounds.x||y<bounds.y||x>=bounds.x+bounds.width||y>=bounds.y+bounds.height)this.dismiss();
  }
  clearPopupIdleTimer(){clearTimeout(this.popupIdleTimer);this.popupIdleTimer=null;}
+ cancelOCR(){
+  if(!this.ocrRequest)return;
+  this.captureGeneration++;this.ocrRequest.abort();this.ocrRequest=null;
+ }
  dismiss(){
+  this.cancelOCR();
   this.captureGeneration++;this.captureRequest?.abort();this.gesture=null;
   this.translation.cancel();this.translation.setContinuation?.(false);
   const popup=this.popup;
@@ -160,8 +175,12 @@ class TranslationWindows {
  }
  closeOverlay(){
   const overlay=this.overlay;
-  this.overlay=null;this.captureImage=null;
+  this.overlay=null;this.captureImage=null;this.restoreOnCancel=false;
   if(overlay&&!overlay.isDestroyed?.())overlay.destroy();
+ }
+ shouldRestore(){
+  const state=this.translation.snapshot();
+  return !!(this.translation.enabled&&(state.awaitingContinuation||state.offerCapture));
  }
  async screenshot(display,signal){
   if(this.captureDisplay&&this.screen.dipToScreenPoint){
@@ -183,12 +202,12 @@ class TranslationWindows {
  }
  async capture(){
   if(!this.translation.enabled)throw Error('请先开启划线翻译模式');
-  if(this.overlay||this.capturing)return;
+  if(this.overlay||this.capturing||this.ocrRequest)return;
   this.capturing=true;
-  const waiting=this.translation.snapshot().awaitingContinuation;
+  const restore=this.shouldRestore()&&this.popup?.isVisible();
   let request;
   try{
-   if(waiting){this.clearPopupIdleTimer();this.popup?.hide();}else this.dismiss();
+   if(restore){this.clearPopupIdleTimer();this.popup.hide();}else this.dismiss();
    this.closeOverlay();
    const generation=this.captureGeneration;
    request=new AbortController();this.captureRequest=request;
@@ -198,12 +217,12 @@ class TranslationWindows {
    const image=await this.screenshot(display,request.signal);
    if(generation!==this.captureGeneration||!this.translation.enabled)return;
    const overlay=new this.BrowserWindow({...display.bounds,show:false,frame:false,resizable:false,alwaysOnTop:true,skipTaskbar:true,backgroundColor:'#102334',webPreferences:webPreferences(path.join(__dirname,'../preload/capture.cjs'))});
-   this.overlay=overlay;this.captureImage=image;
+   this.overlay=overlay;this.captureImage=image;this.restoreOnCancel=restore;
    harden(overlay);overlay.setMenuBarVisibility(false);
    const restoreAfterClose=()=>{
     if(this.overlay!==overlay)return;
     this.closeOverlay();
-    if(this.translation.enabled&&this.translation.snapshot().awaitingContinuation)this.restorePopup();
+    if(restore&&this.shouldRestore())this.restorePopup();
    };
    overlay.on('closed',restoreAfterClose);
    overlay.webContents.on('render-process-gone',restoreAfterClose);
@@ -214,10 +233,10 @@ class TranslationWindows {
   }catch(error){
    this.closeOverlay();
    if(request?.signal.aborted)return;
-   if(waiting&&this.translation.snapshot().awaitingContinuation)this.restorePopup();
+   if(restore&&this.shouldRestore())this.restorePopup();
    throw error;
   }finally{this.captureRequest=null;this.capturing=false;}
  }
- stop(){this.translation.watcher?.off('pointer-down',this.onPointerDown);this.captureGeneration++;this.captureRequest?.abort();this.clearPopupIdleTimer();this.closeOverlay();this.popup?.destroy();this.popup=null;}
+ stop(){this.translation.watcher?.off('pointer-down',this.onPointerDown);this.translation.watcher?.off('text',this.onNewSelection);this.cancelOCR();this.captureGeneration++;this.captureRequest?.abort();this.clearPopupIdleTimer();this.closeOverlay();this.popup?.destroy();this.popup=null;}
 }
 module.exports={TranslationWindows};

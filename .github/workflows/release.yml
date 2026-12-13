@@ -42,6 +42,7 @@ jobs:
           npm ci --no-audit --no-fund
           if ($LASTEXITCODE) { throw "npm ci failed" }
           npm test
+          if ($LASTEXITCODE) { throw "Frontend tests failed" }
           Pop-Location
       - name: Build self-contained Windows app
         shell: pwsh
@@ -61,6 +62,13 @@ jobs:
         env:
           YUKI_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: ./package-release-assets.ps1 -Version $env:YUKI_RELEASE_TAG
+      - name: Verify packaged pet, action catalog, model parts and offline OCR
+        shell: pwsh
+        run: |
+          $version = (Get-Content -LiteralPath VERSION -Raw).Trim()
+          $app = 'releases/electron/yuki-win32-x64-release-candidate-v2/yuki-win32-x64'
+          & ./.electron-build/venv/Scripts/python.exe tools/verify-windows-release.py $app "releases/electron/release-assets-v$version"
+          if ($LASTEXITCODE) { throw "Packaged runtime verification failed" }
       - name: Build Yuki Setup
         shell: pwsh
         run: |
@@ -91,6 +99,7 @@ jobs:
             [version]$_.tag_name.Substring(1) -lt [version]$target -and
             $_.assets.name -contains "yuki-win32-x64-$($_.tag_name).zip"
           } | Sort-Object { [version]$_.tag_name.Substring(1) } -Descending | Select-Object -First 2
+          $latestBase = @($bases)[0].tag_name
           foreach ($release in $bases) {
             $tag = $release.tag_name
             $name = "yuki-win32-x64-$tag.zip"
@@ -98,9 +107,18 @@ jobs:
             try {
               gh release download $tag --pattern $name --output $base --clobber
               if ($LASTEXITCODE) { throw "Could not download the previous package $tag." }
-              python tools/build-update-delta.py $base "$assets/yuki-win32-x64-v$target.zip" $tag.Substring(1) $target "$assets/yuki-update-x64-$tag-to-v$target.zip"
+              $digest = ($release.assets | Where-Object name -eq $name).digest
+              if ($digest -notmatch '^sha256:[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $base).Hash -ne $digest.Substring(7)) {
+                throw "Previous package checksum mismatch for $tag."
+              }
+              $delta = "$assets/yuki-update-x64-$tag-to-v$target.zip"
+              python tools/build-update-delta.py $base "$assets/yuki-win32-x64-v$target.zip" $tag.Substring(1) $target $delta
               if ($LASTEXITCODE) { throw "Could not generate the update from $tag." }
+              if ($tag -eq $latestBase -and (Test-Path -LiteralPath $delta)) {
+                ./tools/test-release-upgrade.ps1 -BaseZip $base -Delta $delta -TargetVersion $target -SetupLayout
+              }
             } catch {
+              if ($tag -eq $latestBase) { throw }
               Write-Warning "Skipping the delta from ${tag}: $($_.Exception.Message)"
             } finally {
               Remove-Item -LiteralPath $base -Force -ErrorAction SilentlyContinue

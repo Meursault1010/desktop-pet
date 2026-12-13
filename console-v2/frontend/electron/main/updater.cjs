@@ -29,6 +29,17 @@ function sameDirectory(left, right) {
 }
 const validStage = dir => typeof dir === 'string' && path.isAbsolute(dir)
   && STAGE.test(path.basename(dir)) && sameDirectory(path.dirname(dir), stageRoot);
+const resultFile = 'result.json';
+
+function processIsRunning(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
 
 class UpdateError extends Error {}
 
@@ -86,6 +97,7 @@ class Updater {
     this.installDir = path.dirname(process.execPath);
     this.userData = app.getPath('userData');
     this.marker = path.join(this.userData, 'pending-update.json');
+    this.fallback = path.join(this.userData, 'update-fallback.json');
     this.state = {phase: this.enabled ? 'idle' : 'unsupported', currentVersion: app.getVersion()};
   }
 
@@ -126,6 +138,8 @@ class Updater {
       if (readyFile && path.basename(readyFile) === 'startup-ready'
           && sameDirectory(path.dirname(readyFile), pending.stage) && pending.version === this.state.currentVersion) {
         await fs.writeFile(readyFile, String(process.pid), {flag: 'wx'});
+        // Older helpers do not record their PID and still need time to commit.
+        if (!pending.helperPid) pending.legacyReadyAt = Date.now();
       }
       await this.observeResult(pending);
     }
@@ -141,24 +155,40 @@ class Updater {
   async observeResult(pending) {
     let result;
     try {
-      result = JSON.parse(await fs.readFile(path.join(pending.stage, 'result.json'), 'utf8'));
+      result = JSON.parse(await fs.readFile(path.join(pending.stage, resultFile), 'utf8'));
     } catch {
       if (this.stopped) return;
-      if (Number.isFinite(pending.startedAt) && Date.now() - pending.startedAt < 15 * 60 * 1000) {
+      const now = Date.now();
+      const activeHelper = processIsRunning(pending.helperPid) && Number.isFinite(pending.startedAt)
+        && now - pending.startedAt < 15 * 60 * 1000;
+      if (activeHelper || (Number.isFinite(pending.legacyReadyAt) && now - pending.legacyReadyAt < 60_000)) {
         this.resultTimer = setTimeout(() => void this.observeResult(pending), 2000);
         this.resultTimer.unref();
         return;
       }
-      result = {status: 'error', message: '无法确认上次更新结果，请重新检查更新。'};
+      result = {status: 'error', message: '上次更新中断，请重新检查更新。'};
     }
     await fs.unlink(this.marker).catch(() => {});
-    if (result.status === 'success' && this.state.currentVersion === pending.version) {
+    if (result?.status === 'success' && this.state.currentVersion === pending.version) {
+      await fs.unlink(this.fallback).catch(() => {});
       await this.removeStage(pending.stage);
       this.set('current');
     } else {
-      if (result.status === 'base-mismatch') this.failedDeltaVersion = pending.version;
-      this.set('error', {message: String(result.message || '安装未完成，请重新检查更新。').slice(0, 250)});
+      if (result?.status === 'base-mismatch') {
+        this.failedDeltaVersion = pending.version;
+        // Switching off a bad patch must survive quitting the app between retries.
+        await fs.writeFile(this.fallback, JSON.stringify({from:this.state.currentVersion,to:pending.version,
+          installDir:this.installDir})).catch(()=>{});
+      }
+      this.set('error', {version:pending.version,message: String(result?.message || '安装未完成，请重新检查更新。').slice(0, 250)});
     }
+  }
+
+  async needsFullUpdate(tag) {
+    if (this.failedDeltaVersion && tag === 'v'+this.failedDeltaVersion) return true;
+    const saved=await fs.readFile(this.fallback,'utf8').then(JSON.parse).catch(()=>null);
+    return saved?.from===this.state.currentVersion && typeof saved.installDir==='string'
+      && sameDirectory(this.installDir,saved.installDir) && tag==='v'+saved.to;
   }
 
   async check(background = false) {
@@ -176,7 +206,7 @@ class Updater {
       if (!response.ok) throw new Error(`GitHub HTTP ${response.status}`);
       const release = await response.json();
       const asset = releaseAsset(release, this.state.currentVersion, this.setupInstall,
-        release.tag_name === `v${this.failedDeltaVersion}`);
+        await this.needsFullUpdate(release?.tag_name));
       if (this.stopped) return this.snapshot();
       this.asset = asset;
       if (!asset) return this.set('current');
@@ -252,22 +282,28 @@ class Updater {
       await fs.copyFile(path.join(__dirname, 'apply-update.ps1'), helper);
       await fs.writeFile(plan, JSON.stringify({...download, pid: process.pid, installDir: this.installDir,
         setupInstall: this.setupInstall, showProgress: true}));
-      await fs.writeFile(this.marker, JSON.stringify({
-        stage, version: download.version, startedAt: Date.now(), installDir: this.installDir,
-      }));
       if (this.stopped) throw new Error('App is exiting');
       const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
-      const child = spawn(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helper, '-Plan', plan],
-        {cwd: stage, detached: true, windowsHide: true, stdio: 'ignore'});
-      await new Promise((resolve, reject) => {
-        child.once('spawn', resolve);
-        child.once('error', reject);
-      });
+      const output = await fs.open(path.join(stage, 'helper.log'), 'a');
+      let child;
+      try {
+        child = spawn(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helper, '-Plan', plan],
+          {cwd: stage, detached: true, windowsHide: true, stdio: ['ignore', output.fd, output.fd]});
+        await new Promise((resolve, reject) => {
+          child.once('spawn', resolve);
+          child.once('error', reject);
+        });
+      } finally {
+        await output.close();
+      }
+      await fs.writeFile(this.marker, JSON.stringify({
+        stage, version: download.version, startedAt: Date.now(), installDir: this.installDir, helperPid: child.pid,
+      }));
       child.unref();
       this.downloaded = null;
       let exited = false;
       child.once('exit', () => { exited = true; });
-      void this.watchPreparation(stage, download.version, () => exited || child.exitCode !== null);
+      void this.watchPreparation(stage, download.version, () => exited || child.exitCode !== null || child.signalCode !== null);
       return this.snapshot();
     } catch (error) {
       await fs.unlink(this.marker).catch(() => {});
@@ -282,15 +318,21 @@ class Updater {
     while (!this.stopped) {
       const progress = await fs.readFile(stepFile, 'utf8').catch(() => '');
       if (this.stopped) return;
-      const stageResult = await fs.readFile(path.join(stage, 'result.json'), 'utf8').catch(() => '');
+      const stageResult = await fs.readFile(path.join(stage, resultFile), 'utf8').catch(() => '');
       if (this.stopped) return;
       if (stageResult) {
         await this.observeResult({stage, version, startedAt: Date.now()});
         return;
       }
       if (hasExited()) {
+        // The helper can atomically publish the final result between the read
+        // above and the exit event. Keep the base-mismatch diagnosis in that race.
+        if (await fs.stat(path.join(stage,resultFile)).catch(()=>null)) {
+          await this.observeResult({stage,version});
+          return;
+        }
         await fs.unlink(this.marker).catch(() => {});
-        this.set('error', {version, message: '更新程序提前退出，请重新检查更新。'});
+        this.set('error', {version, message: '更新程序提前退出，当前版本仍可使用。请重新检查更新或运行新版 Setup 升级。'});
         return;
       }
       const match = /^(verifying|preparing|switching) (-1|\d{1,2})$/.exec(progress);

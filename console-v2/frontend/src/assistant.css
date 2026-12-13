@@ -408,3 +408,20 @@
 .composer-model-menu button svg {
   color: var(--accent);
 }
+
+.assistant-history .assistant-archive-link {
+  padding: 5px 6px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 6px;
+}
+.assistant-history .assistant-archive-link:hover { background: var(--soft); }
+.assistant-history-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+.assistant-history-tools .assistant-history-clear { font-size: 12px; }
+.assistant-history .assistant-history-item { flex-shrink: 0; }

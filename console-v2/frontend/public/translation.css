@@ -28,8 +28,8 @@ footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:w
 #method{flex:1 1 120px;line-height:1.6;overflow-wrap:anywhere}
 footer>div{display:flex;gap:5px;flex-shrink:0;margin-left:auto}
 footer button{font-size:12px;white-space:nowrap;min-height:32px}
-#copy{background:var(--accent-soft);color:var(--accent)}
-#copy:hover:not(:disabled){background:var(--hover)}
+#copy,#capture{background:var(--accent-soft);color:var(--accent)}
+#copy:hover:not(:disabled),#capture:hover:not(:disabled){background:var(--hover)}
 #copy:disabled{background:var(--surface-2);color:var(--muted)}
 #retry{border-color:var(--control-line)}
 .resize-hint{position:absolute;right:0;bottom:0;width:19px;height:19px;min-height:0;padding:3px;border:0;border-radius:5px 0 0 0;cursor:nwse-resize;touch-action:none;user-select:none;color:var(--muted)}

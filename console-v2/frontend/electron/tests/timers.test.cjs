@@ -76,19 +76,51 @@ test('rest reminders stay quiet during a focus session and resume right after it
   assert.equal(service.health.next,START+20001+50*60000);
 });
 
-test('waking from sleep never replays missed reminders, but a finished session still counts',t=>{
+test('resume catches up tasks and focus in one audible card without replaying rest',t=>{
   const {service,notes,at}=fixture(t);
   service.apply({todos:[{id:'a',text:'取快递',due:new Date(START+60000).toISOString(),done:false}]});
   service.apply({health:{enabled:true,minutes:50,next:START+120000}});
   service.apply({focus:{mode:'focus',duration:1,breakDuration:5,end:START+180000,remaining:60}});
   service.suspend();
-  const fired=at(START+600000).wake({silent:true});
-  assert.equal(fired.length,1,'only the focus session speaks up');
-  assert.equal(fired[0].kind,'focus');
-  assert.equal(service.todos[0].notified,true,'the missed todo is marked spent in silence');
+  const fired=at(START+600000).wake();
+  assert.deepEqual(fired.map(event=>event.kind),['focus','todo']);
+  assert.equal(service.todos[0].notified,true);
   assert.ok(service.health.next>START+600000,'the missed rest is pushed out without a nag');
-  assert.deepEqual(notes,[fired[0].text]);
+  assert.deepEqual(notes,['睡眠期间有 1 项待办到期：取快递（专注已完成）']);
+  assert.equal(service.focus.completed,1);
   assert.equal(at(START+600001).advance().length,0,'nothing fires twice on the way back');
+});
+
+test('power events summarize a long overdue queue once, preserve future deadlines and persist delivery',t=>{
+  const powerMonitor=new (require('node:events').EventEmitter)();
+  const cards=[];
+  const {service,scheduled,at,dir}=fixture(t,{powerMonitor,notify:(text,kind)=>cards.push({text,kind})});
+  service.start();
+  service.apply({todos:[5,4,3,2,1,0,20].map(n=>({id:String(n),done:n===0,text:'项目'+n,due:new Date(START+n*1000).toISOString()}))});
+  powerMonitor.emit('suspend');
+  assert.equal(scheduled.length,0);
+  at(START+10000);
+  powerMonitor.emit('resume');
+  powerMonitor.emit('resume');
+  assert.deepEqual(cards,[{kind:'todo',text:'睡眠期间有 5 项待办到期：项目1、项目2、项目3 等'}]);
+  assert.deepEqual(scheduled.map(s=>s.ms),[10050]);
+  const reopened=new WorkbenchTimers({file:path.join(dir,'workbench-timers.json'),now:()=>START+10000});
+  assert.deepEqual(reopened.advance(),[]);
+  assert.equal(reopened.todos.filter(item=>item.notified).length,5);
+  assert.equal(at(START+20001).advance()[0].text,'待办提醒：项目20');
+  service.stop();
+  assert.equal(powerMonitor.listenerCount('resume'),0);
+});
+
+test('a missed rest timer alone is quietly rescheduled and broadcast once',t=>{
+  let changes=0;
+  const {service,notes,at}=fixture(t,{changed:()=>changes++});
+  service.apply({health:{enabled:true,minutes:30,next:START+100}});
+  service.suspend();
+  at(START+60000).wake();
+  assert.equal(service.health.next,START+31*60000);
+  assert.equal(changes,1);
+  assert.deepEqual(notes,[]);
 });
 
 test('a restart keeps absolute deadlines and continues by the real clock',t=>{
@@ -102,6 +134,22 @@ test('a restart keeps absolute deadlines and continues by the real clock',t=>{
   assert.equal(reopened.focus.completed,1);
   assert.equal(reopened.focus.end,null);
   assert.deepEqual(reopened.advance(),[],'and neither of them repeats');
+});
+
+test('startup arms restored reminders even if the workbench never opens',t=>{
+  const {dir,service,at,scheduled,notes}=fixture(t);
+  service.apply({todos:[{id:'a',text:'还书',due:new Date(START+1000).toISOString()}]});
+  service.stop();
+  at(START+2000);
+  const reopened=new WorkbenchTimers({file:path.join(dir,'workbench-timers.json'),now:service.now,
+    setTimeoutImpl:service.setTimeoutImpl,clearTimeoutImpl:service.clearTimeoutImpl,notify:service.notify});
+  reopened.start();
+  assert.equal(scheduled.length,1);
+  assert.equal(scheduled[0].ms,50);
+  scheduled.shift().fn();
+  assert.deepEqual(notes,['待办提醒：还书']);
+  assert.equal(scheduled.length,1);
+  reopened.stop();
 });
 
 test('only one wake-up is armed at a time and it always points at the nearest deadline',t=>{
