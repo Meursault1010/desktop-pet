@@ -20,8 +20,10 @@ $oldEnv = @{}
 $passed = $false
 New-Item -ItemType Directory -Path $root,$stage | Out-Null
 try {
-    tar.exe -xf $baseFile -C $root
-    if ($LASTEXITCODE) { throw 'Failed to unpack the previous release.' }
+    # Windows tar can skip Chinese ZIP entries on an English runner. Use the
+    # same ZIP reader as the updater and preserve the original Unicode names.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($baseFile, $root, [Text.Encoding]::UTF8)
     $from = (Get-Content -LiteralPath "$app/resources/app/package.json" -Raw | ConvertFrom-Json).version
     if (([version]$from) -ge ([version]$TargetVersion)) { throw 'Unexpected version order.' }
     if ($SetupLayout) {
