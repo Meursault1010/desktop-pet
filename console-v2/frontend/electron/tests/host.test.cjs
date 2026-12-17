@@ -32,6 +32,14 @@ test('spawn once, readiness, request, bounded queue and exit cleanup',async()=>{
     await assert.rejects(s.request('get_state'),/队列/);await assert.rejects(delayed,/超时/);assert.equal(s.pending.size,0);
   }finally{await s.stop();}assert.equal(s.child,null);
 });
+test('a backend that acknowledged shutdown has time to finish its cleanup',async()=>{
+  const s=create({args:[path.join(__dirname,'fixture.cjs'),'slow-cleanup'],timeout:1000});
+  await s.start();
+  const child=s.child;
+  await s.stop();
+  assert.equal(child.exitCode,0);
+  assert.equal(child.signalCode,null);
+});
 test('incompatible protocol fails startup and cleans up',async()=>{
   const s=create({args:[path.join(__dirname,'fixture.cjs'),'bad-version']});try{await assert.rejects(s.start(),/版本/);}finally{await s.stop();}
 });

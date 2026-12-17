@@ -2,10 +2,12 @@
 const {app,BrowserWindow,Tray,Menu,Notification,ipcMain,protocol,session,dialog,nativeImage,nativeTheme,clipboard,powerMonitor,safeStorage,screen,desktopCapturer,globalShortcut,shell}=require('electron');
 const path=require('node:path');
 const fs=require('node:fs');
-const {spawn}=require('node:child_process');
+const {syncDesktopShortcutIcon}=require('./desktop-shortcut-icon.cjs');
 const smoke=process.argv.includes('--smoke-test');
 const updateReadyFile=process.env.YUKI_UPDATE_READY_FILE;
+const backgroundRestart=!!updateReadyFile&&process.env.YUKI_BACKGROUND_UPDATE==='1';
 delete process.env.YUKI_UPDATE_READY_FILE;
+delete process.env.YUKI_BACKGROUND_UPDATE;
 app.setName('yuki');
 if(process.env.YUKI_USER_DATA)app.setPath('userData',path.resolve(process.env.YUKI_USER_DATA));
 const ownsLock=app.requestSingleInstanceLock();
@@ -106,7 +108,7 @@ protocol.registerSchemesAsPrivileged([{scheme:'yuki',privileges:{standard:true,s
 let window=null,tray=null,sidecar=null,quitting=false,exitWork=null,started=false,startFallback=null,notificationWindow=null,notificationReady=null,notificationTimer=null,timers=null;
 let runtimeRoot,uiRoot;
 let desktopServices,modelConfig,workbenchConfig,quickTools,conversations;
-let updater;
+let updater,builtinChanging=false,hasChatDraft=false;
 let registeredShortcuts={};
 function shortcutAction(id){return {console:showConsole,visibility:()=>void sidecar.request('toggle_visibility',{}).catch(log),translation:()=>{try{translationMode(!translation.enabled);}catch(e){translation.update({error:String(e.message||e)});}},capture:()=>void startTranslationCapture()}[id];}
 function installShortcuts(next,{allowConflicts=false,previousConfig={}}={}){
@@ -139,10 +141,10 @@ function installShortcuts(next,{allowConflicts=false,previousConfig={}}={}){
 }
 async function syncWorkbench(){const c=workbenchConfig.snapshot();assistant.workbenchContext=c.persona+String.fromCharCode(10)+c.memory;if(sidecar?.ready)await sidecar.request('configure_ui',{theme:c.theme,bubble:c.bubble,reduced:c.reduced,translation:!!translation?.enabled}).catch(log);}
 let translation,translationWindows,translationTrayEnabled=false;
-let avatarIconState='frozen',desktopShortcutWork=Promise.resolve();
+let avatarIconState='frozen';
 function translationMode(enabled){const result=translation.setEnabled(enabled);if(!enabled){translationWindows.dismiss();translationWindows.closeOverlay();}refreshTray();if(workbenchConfig)void syncWorkbench();return result;}
 function startTranslationCapture(){return translationWindows.capture().catch(error=>{translation.update({error:String(error.message||error)});});}
-function showConsole(){if(window&&!window.isDestroyed()){if(window.isMinimized())window.restore();window.show();window.focus();setAvatarIconState('active');}}
+function showConsole(){if(!quitting&&window&&!window.isDestroyed()){if(window.isMinimized())window.restore();window.show();window.focus();setAvatarIconState('active');}}
 function workbenchVisible(){return !!(window&&!window.isDestroyed()&&window.isVisible()&&!window.isMinimized());}
 let overviewOpen=false;
 async function syncOverviewPreview(){
@@ -178,7 +180,14 @@ function notifyDesktop(text,kind){
     if(desktopReminders.length>20)desktopReminders.shift();
   }).catch(error=>{log(`自绘桌面提醒失败：${error.message||error}`);if(Notification.isSupported())new Notification({title:'Yuki · 小提醒',body:text,silent:true}).show();});
 }
-function markStarted(){if(started||quitting)return;started=true;clearTimeout(startFallback);startFallback=null;showConsole();refreshTray();}
+function markStarted(){if(started||quitting)return;started=true;clearTimeout(startFallback);startFallback=null;if(backgroundRestart)setAvatarIconState('active');else showConsole();refreshTray();}
+function canRestartForUpdate(){
+  return started&&!quitting&&!workbenchVisible()&&!hasChatDraft&&!assistant.active&&!quickChat.busy
+    &&!builtinChanging&&!builtinTask&&!localModel?.starting&&!translationWindows?.capturing
+    &&!translationWindows?.overlay&&!translationWindows?.ocrRequest&&!translationWindows?.popup?.isVisible()
+    &&!translation?.watcher.busy&&translation?.state.phase!=='loading'&&!translation?.state.awaitingContinuation
+    &&powerMonitor.getSystemIdleTime()>=120;
+}
 function waitForExitAnimation(){
   return new Promise(resolve=>{
     if(!sidecar?.ready)return resolve();
@@ -191,9 +200,14 @@ function waitForExitAnimation(){
     sidecar.request('prepare_exit',{}).catch(finish);
   });
 }
+function freezeForExit(){
+  quitting=true;
+  avatarIconState='frozen';
+  updateDesktopShortcutIcon('frozen');
+}
 async function stopAndQuit({updating=false}={}){
   if(exitWork)return exitWork;
-  quitting=true;
+  freezeForExit();
   updater?.stop();
   modelImportAbort.abort();
   githubStar.stop();
@@ -203,7 +217,7 @@ async function stopAndQuit({updating=false}={}){
   exitWork=(async()=>{
     // An update has a bounded switch window. Normal exits keep the full walk animation.
     if(!updating)await waitForExitAnimation();
-    setAvatarIconState('frozen');await desktopShortcutWork;globalShortcut.unregisterAll();
+    refreshAvatarIcons();globalShortcut.unregisterAll();
     clearTimeout(notificationTimer);notificationWindow?.destroy();notificationWindow=null;
     timers?.stop();translation?.stop();translationWindows?.stop();desktopServices?.stop();
     const results=await Promise.allSettled([sidecar?.stop(),localModel?.stop(),builtinTask]);
@@ -217,6 +231,8 @@ async function stopAndQuit({updating=false}={}){
 }
 function configureIpc(){
   ipcMain.handle('yuki:update-status',event=>{guard(event);return updater.snapshot();});
+  ipcMain.handle('yuki:update-automatic',(event,value)=>{guard(event);return updater.setAutomatic(value);});
+  ipcMain.on('yuki:update-draft',(event,value)=>{guard(event);hasChatDraft=value===true;});
   ipcMain.handle('yuki:update-check',event=>{guard(event);return updater.check();});
   ipcMain.handle('yuki:update-download',event=>{guard(event);return updater.download();});
   ipcMain.handle('yuki:update-install',event=>{guard(event);return updater.install();});
@@ -257,7 +273,6 @@ function configureIpc(){
     return value;
   });
   ipcMain.handle('yuki:workbench-todo-change',(event,change)=>{guard(event);return timers.changeTodo(change);});
-  let builtinChanging=false;
   ipcMain.handle('yuki:builtin-model-action',async(event,action)=>{
     guard(event);
     if(action==='cancel'){
@@ -448,26 +463,21 @@ function iconPathForState(state){
 }
 function refreshAvatarIcons(){setAvatarIconState(avatarIconState);}
 function updateDesktopShortcutIcon(state){
- if(process.platform!=='win32'||!app.isPackaged)return Promise.resolve(false);
- const helper=path.join(__dirname,'desktop-shortcut-icon.ps1');
- const iconPath=iconPathForState(state);
- const run=()=>new Promise(resolve=>{
-  const powershell=path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
-  const child=spawn(powershell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',helper,'-TargetExe',process.execPath,'-IconPath',iconPath],{windowsHide:true,stdio:'ignore'});
-  child.once('error',error=>{log(`更新桌面快捷方式图标失败：${error.message}`);resolve(false);});
-  child.once('close',code=>{if(code!==0)log(`更新桌面快捷方式图标失败，退出代码 ${code}`);resolve(code===0);});
- });
- desktopShortcutWork=desktopShortcutWork.then(run,run);
- return desktopShortcutWork;
+ if(process.platform!=='win32'||!app.isPackaged)return;
+ try{
+  const folders=[app.getPath('desktop'),process.env.PUBLIC&&path.join(process.env.PUBLIC,'Desktop')];
+  syncDesktopShortcutIcon({shell,folders,target:process.execPath,icon:iconPathForState(state),log});
+ }catch(error){log('更新桌面快捷方式图标失败：'+error.message);}
 }
 function setAvatarIconState(state){
+ if(quitting&&state==='active')return;
+ if(state!==avatarIconState)updateDesktopShortcutIcon(state);
  avatarIconState=state;
  const image=nativeImage.createFromPath(iconPathForState(state));
  if(!image.isEmpty()){
   if(tray&&!tray.isDestroyed())tray.setImage(image);
   if(window&&!window.isDestroyed())window.setIcon(image);
  }
- void updateDesktopShortcutIcon(state);
 }
 
 function refreshTray(){
@@ -522,6 +532,9 @@ async function createConsole(){
   window=new BrowserWindow({title:'yuki · 桌面小屋',width:900,height:740,minWidth:520,minHeight:420,resizable:true,movable:true,
     icon:iconPathForState('frozen'),
     show:false,backgroundColor:'#E8EEF3',webPreferences:{...webPreferences(path.join(__dirname,'../preload/console.cjs')),backgroundThrottling:false}});
+  // Windows logoff/restart bypasses before-quit. Only freeze once the session
+  // actually ends, so cancelling a shutdown keeps a running pet active.
+  window.on('session-end',freezeForExit);
   harden(window);window.setMenuBarVisibility(false);
   let visible=workbenchVisible();
   for(const event of ['show','hide','minimize','restore'])window.on(event,()=>{
@@ -544,13 +557,13 @@ else {
   app.on('window-all-closed',()=>{});
   app.whenReady().then(async()=>{
     await registerResources();
-    await updateDesktopShortcutIcon('frozen');
+    updateDesktopShortcutIcon('frozen');
     nativeTheme.on('updated',refreshAvatarIcons);
     const setupInstall=app.isPackaged&&fs.existsSync(path.join(path.dirname(process.execPath),'setup-install.ini'));
     const installedModel=setupInstall?path.join(app.getPath('userData'),'models','Qwen3.8-4B-Q4_K_M.gguf'):undefined;
     updater=new Updater({
       app, log, enabled:app.isPackaged && process.platform==='win32' && process.arch==='x64' && !smoke,
-      setupInstall,
+      setupInstall,canRestart:canRestartForUpdate,
       changed:value=>send('yuki:update-status',value), quit:()=>void stopAndQuit({updating:true}),
     });
     sidecar=new Sidecar(backendOptions());
@@ -584,7 +597,9 @@ else {
     modelConfig.startupAllowance=endpoint=>endpoint===LOCAL_ENDPOINT&&modelConfig.builtinEnabled&&(!localModel.child||localModel.starting||localModel.stoppingChild)?LOCAL_START_TIMEOUT:0;
     if(modelConfig.builtinEnabled&&!modelConfig.builtinIdleUnload&&modelConfig.value.endpoint===LOCAL_ENDPOINT)void localModel.ensure().catch(error=>log('本地 Qwen：'+error.message));
     const {WorkbenchConfig}=require('./workbench-config.cjs');workbenchConfig=new WorkbenchConfig(path.join(app.getPath('userData'),'workbench.json'));
-    conversations=await Conversations.loadAsync(path.join(app.getPath('userData'),'conversations.json'),{log});
+    conversations=await Conversations.loadAsync(path.join(app.getPath('userData'),'conversations.json'),{
+      log,hasAttachment:id=>assistant.attachments.items.has(id),
+    });
     if(!conversations.sessions.length)await conversations.create();
     assistant.configure(modelConfig);
     desktopServices=new DesktopServices({app,clipboard,powerMonitor,log,react:async entry=>{
@@ -643,7 +658,7 @@ else {
     void updater.start(updateReadyFile).catch(error=>log('初始化 Yuki 更新：'+error.message));
     if(smoke)await require(process.env.YUKI_WORKBENCH_SMOKE==='1'?'./workbench-smoke.cjs':process.env.YUKI_AI_SMOKE==='1'?'./ai-smoke.cjs':process.env.YUKI_TIMERS_SMOKE==='1'?'./timers-smoke.cjs':'./smoke.cjs').run({app,window,sidecar,tray,stopAndQuit,log,translation,translationWindows,quickTools,desktopServices,timers,desktopReminders,notifyWindow:()=>notificationWindow});
   }).catch(async error=>{log(error.stack||error.message);
-    if(smoke){console.error(error);process.exitCode=1;await sidecar?.stop();await logger.flush();app.exit(1);}
+    if(smoke){freezeForExit();console.error(error);process.exitCode=1;await sidecar?.stop();await logger.flush();app.exit(1);}
     else {dialog.showErrorBox('yuki 启动失败',error.message);await stopAndQuit();}
   });
 }

@@ -45,6 +45,29 @@ test('a focus session completes once, counts itself and hands over to the break'
   assert.equal(service.focus.completed,1);
 });
 
+for(const resume of ['wake','restart']){
+  test(`after ${resume}, a focus session counts on its local deadline date`,t=>{
+    const midnight=new Date(2026,11,16).getTime();
+    for(const [offset,expected] of [[0,1],[-60000,0]]){
+      const {service,dir,notes,at}=fixture(t);
+      at(midnight-120000).apply({focus:{end:midnight+offset}});
+      service.suspend();
+      at(midnight+600000);
+      const file=path.join(dir,'workbench-timers.json');
+      const active=resume==='wake'?service:new WorkbenchTimers({file,now:service.now,notify:service.notify});
+      if(resume==='wake')active.wake();
+      else active.advance();
+      assert.equal(active.focus.mode,'break');
+      assert.equal(active.focus.completedDate,'2026-12-16');
+      assert.equal(active.focus.completed,expected);
+      assert.equal(JSON.parse(fs.readFileSync(file,'utf8')).focus.completed,expected);
+      assert.deepEqual(active.advance(),[]);
+      assert.equal(notes.length,1);
+      active.stop();
+    }
+  });
+}
+
 test('todo reminders fire once each and a stale patch cannot re-arm them',t=>{
   const {service,notes,at,advanceTo}=fixture(t);
   const due=new Date(START+1000).toISOString();

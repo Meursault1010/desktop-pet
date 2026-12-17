@@ -36,12 +36,13 @@ export type AttachmentReview={reviewId:string;endpoint:string;endpointHost:strin
 export type UpdateStatus = {
   phase: 'idle' | 'checking' | 'current' | 'available' | 'downloading' | 'ready' | 'installing' | 'error' | 'unsupported';
   currentVersion: string;
+  automatic?: boolean;
   version?: string;
   progress?: number;
   size?: number;
   manual?: boolean;
   incremental?: boolean;
-  installStep?: 'verifying' | 'preparing' | 'switching';
+  installStep?: 'verifying' | 'preparing' | 'waiting' | 'switching';
   message?: string;
 };
 export type GithubStarStatus =
@@ -52,6 +53,8 @@ export type GithubStarStatus =
 export interface DesktopHost {
   githubStar?(action:'status'|'start'|'cancel'):Promise<GithubStarStatus>;
   updateStatus?():Promise<UpdateStatus>;
+  updateAutomatic?(enabled:boolean):Promise<UpdateStatus>;
+  updateDraft?(pending:boolean):void;
   updateCheck?():Promise<UpdateStatus>;
   updateDownload?():Promise<UpdateStatus>;
   updateInstall?():Promise<UpdateStatus>;

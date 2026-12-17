@@ -153,9 +153,11 @@ class WorkbenchTimers {
     const now=this.now(),fired=[],dayChanged=this.rollFocusDay(now);
     if(this.focus.end&&now>=this.focus.end){
       const focusEnded=this.focus.mode==='focus',breakMinutes=this.focus.breakDuration;
+      // Wake-up or startup can deliver yesterday's reminder after the daily reset.
+      const completedToday=focusEnded&&localDateKey(this.focus.end)===this.focus.completedDate;
       this.focus={...this.focus,end:null,mode:focusEnded?'break':'focus',
         remaining:(focusEnded?breakMinutes:this.focus.duration)*60,
-        completed:this.focus.completed+(focusEnded?1:0)};
+        completed:this.focus.completed+(completedToday?1:0)};
       fired.push({kind:'focus',at:now,text:focusEnded?`这段专注完成了。休息${breakMinutes}分钟，再继续吧。`:'休息结束，准备开始下一段专注吧。'});
     }
     const due=this.todos.filter(item=>!item.done&&!item.notified&&item.due&&Date.parse(item.due)<=now)

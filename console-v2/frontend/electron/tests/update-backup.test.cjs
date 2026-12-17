@@ -43,7 +43,7 @@ function Write-UpdateLog([string]$Message) {}
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:YUKI_TEST_HELPER, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-foreach ($name in @('Test-ReparsePoint', 'Remove-RepeatedBackupFiles', 'Complete-RollbackBackup')) {
+foreach ($name in @('Test-ReparsePoint', 'Get-UpdateStreamHash', 'Get-UpdateFileHash', 'Remove-RepeatedBackupFiles', 'Complete-RollbackBackup')) {
     $definition = $ast.EndBlock.Statements | Where-Object Name -eq $name
     . ([scriptblock]::Create($definition.Extent.Text))
 }

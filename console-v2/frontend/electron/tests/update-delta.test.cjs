@@ -24,6 +24,48 @@ test('an interrupted update without a running helper clears the pending marker i
   }
 });
 
+test('a long wait for idle does not expire a fresh startup acknowledgement', {skip:process.platform!=='win32'}, async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yuki-startup-'));
+  const stage=await fs.mkdtemp(path.join(os.tmpdir(),'yuki-update-'));
+  const installDir=path.join(root,'app');
+  const version='1.1.12';
+  const updater=new Updater({app:{getVersion:()=>version,getPath:()=>root},enabled:true,changed:()=>{}});
+  t.after(async()=>{
+    updater.stop();
+    await fs.rm(root,{recursive:true,force:true});
+    await fs.rm(stage,{recursive:true,force:true});
+  });
+  updater.installDir=installDir;
+  await fs.mkdir(installDir);
+  await fs.writeFile(path.join(installDir,'release-manifest.json'),JSON.stringify({
+    version:'v'+version,modelFile:'Qwen3.8-4B-Q4_K_M.gguf',modelSha256:'a'.repeat(64),
+  }));
+  const pending={stage,installDir,version,automatic:true,helperPid:process.pid,startedAt:Date.now()-16*60000};
+  await fs.writeFile(updater.marker,JSON.stringify(pending));
+  const ready=path.join(stage,'startup-ready');
+  await updater.start(ready);
+  assert.equal(await fs.readFile(ready,'utf8'),String(process.pid));
+  assert.equal(updater.snapshot().phase,'installing');
+  await fs.access(updater.marker);
+  await fs.writeFile(path.join(stage,'result.json'),JSON.stringify({status:'success'}));
+  // Wait for the scheduled poll so the test also detects a lost observer.
+  for(let i=0;i<60&&updater.snapshot().phase==='installing';i++){
+    await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  assert.equal(updater.snapshot().phase,'current');
+  await assert.rejects(fs.access(updater.marker),{code:'ENOENT'});
+});
+
+test('without a fresh startup acknowledgement an old live PID still times out',async t=>{
+  const stage=await fs.mkdtemp(path.join(os.tmpdir(),'yuki-update-'));
+  const updater=new Updater({app:{getVersion:()=>'1.1.12',getPath:()=>stage},enabled:true,changed:()=>{}});
+  t.after(async()=>{updater.stop();await fs.rm(stage,{recursive:true,force:true});});
+  await fs.writeFile(updater.marker,'{}');
+  await updater.observeResult({stage,version:'1.1.12',helperPid:process.pid,startedAt:Date.now()-16*60000});
+  assert.equal(updater.snapshot().phase,'error');
+  await assert.rejects(fs.access(updater.marker),{code:'ENOENT'});
+});
+
 test('a rejected delta is skipped after restart only for its installation and version pair',async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'yuki-recovery-'));
   t.after(()=>fs.rm(dir,{recursive:true,force:true}));
@@ -84,9 +126,10 @@ test('both editions prefer the smaller verified update built for their exact ver
     assert.equal(releaseAsset(release, '1.1.11', installed), null);
   }
   assert.equal(releaseAsset(release, '1.1.8', false).name, full);
-  assert.equal(releaseAsset(release, '1.1.8', true).manual, true);
+  assert.equal(releaseAsset(release, '1.1.8', true).name, full);
   assert.equal(releaseAsset(release, '1.1.9', false, true).name, full);
-  assert.equal(releaseAsset(release, '1.1.9', true, true).manual, true);
+  assert.equal(releaseAsset(release, '1.1.9', true, true).name, full);
+  assert.equal(releaseAsset({tag_name:tag,assets:[asset(setup,1e9)]},'1.1.9',true).manual,true);
 });
 
 test('unsigned metadata, an unexpected URL or an oversized delta uses the edition fallback', () => {
@@ -97,6 +140,6 @@ test('unsigned metadata, an unexpected URL or an oversized delta uses the editio
   ]) {
     const release = {tag_name: tag, assets: [asset(full, 1e9), invalid, asset(setup, 1e9)]};
     assert.equal(releaseAsset(release, '1.1.9').name, full);
-    assert.equal(releaseAsset(release, '1.1.9', true).manual, true);
+    assert.equal(releaseAsset(release, '1.1.9', true).name, full);
   }
 });

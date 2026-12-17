@@ -3,6 +3,8 @@ const {contextBridge,ipcRenderer}=require('electron');
 contextBridge.exposeInMainWorld('yukiHost',Object.freeze({
   kind:'electron',
   updateStatus:()=>ipcRenderer.invoke('yuki:update-status'),
+  updateAutomatic:value=>ipcRenderer.invoke('yuki:update-automatic',value),
+  updateDraft:value=>ipcRenderer.send('yuki:update-draft',value===true),
   updateCheck:()=>ipcRenderer.invoke('yuki:update-check'),
   updateDownload:()=>ipcRenderer.invoke('yuki:update-download'),
   updateInstall:()=>ipcRenderer.invoke('yuki:update-install'),

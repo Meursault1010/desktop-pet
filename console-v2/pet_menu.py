@@ -2,8 +2,8 @@
 from html import escape
 from pet_quick_tools import QuickToolsPane
 from pet_ui_style import PET_MENU_NAME, palette, motion_allowed
-from PySide6.QtCore import QSize, Qt, QTimer, QVariantAnimation, QPropertyAnimation, QEasingCurve, QPointF, QRectF
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QFont, QIcon, QPainter, QPen, QPixmap, QPainterPath
+from PySide6.QtCore import QCoreApplication, QEvent, QSize, Qt, QTimer, QVariantAnimation, QPropertyAnimation, QEasingCurve, QPointF, QRectF
+from PySide6.QtGui import QActionEvent, QColor, QCursor, QGuiApplication, QFont, QIcon, QPainter, QPen, QPixmap, QPainterPath
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QMenu, QToolButton, QVBoxLayout, QWidget, QWidgetAction, QTextBrowser, QTabBar, QStackedWidget, QScrollArea, QFrame, QSizePolicy, QGraphicsOpacityEffect
 
 
@@ -257,7 +257,6 @@ class CompanionMenu(QMenu):
         self.setObjectName(PET_MENU_NAME)
         self.setFont(QFont('Microsoft YaHei UI', 10))
         self.setMinimumSize(280, 160)
-        self._applying_size = False
         self._open_reveal = QPropertyAnimation(self, b'windowOpacity', self)
         self._open_reveal.setStartValue(.74)
         self._open_reveal.setEndValue(1.)
@@ -546,7 +545,6 @@ class CompanionMenu(QMenu):
         grip_action.setDefaultWidget(grip_row)
         grip_action.setEnabled(True)
         self.addAction(grip_action)
-        self.aboutToShow.connect(self.restore_menu_size)
         self.resize_handle_action = grip_action
 
     def finish_page_reveal(self):
@@ -562,40 +560,37 @@ class CompanionMenu(QMenu):
             self.page_reveal.setEndValue(1.)
             self.page_reveal.start()
 
-    def restore_menu_size(self):
-        self._applying_size = True
-        saved = CompanionMenu._last_size
-        screen = QGuiApplication.screenAt(QCursor.pos()) or self.screen()
-        area = screen.availableGeometry()
-        width = min(area.width(), max(self.minimumWidth(), saved.width()))
-        height = min(area.height(), max(self.minimumHeight(), saved.height() if CompanionMenu._user_resized else self.height()))
-        self.resize(width, height)
-        self._applying_size = False
-        QTimer.singleShot(0, self.sync_resizable_content)
+    def _refresh_action_layout(self):
+        # A QWidgetAction does not notify QMenu when its embedded widget changes
+        # size. Invalidate the cached action rectangles before QMenu places the
+        # popup so both the painted commands and their hit targets move together.
+        QCoreApplication.sendEvent(self, QActionEvent(QEvent.Type.ActionChanged, self.chat_action))
+        return self.sizeHint()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if not hasattr(self, 'composer'):
-            return
-        if CompanionMenu._user_resized and not self._applying_size:
-            CompanionMenu._last_size = QSize(self.width(), self.height())
-        self.sync_resizable_content()
-
-    def sync_resizable_content(self):
-        if not hasattr(self, 'composer'):
-            return
-        self.composer.setFixedWidth(max(260, self.width()-20))
-        if getattr(self, '_menu_chrome_height', 0):
-            self.composer.setFixedHeight(max(150, self.height()-self._menu_chrome_height))
+    def _layout_menu(self, width, height, available_height):
+        self.ensurePolished()
+        # The frame has 9px padding and a 1px border on either side.
+        inner_width = max(self.minimumWidth(), width) - 20
+        if not self.isVisible() or not hasattr(self, '_menu_chrome_height'):
+            # Measure in one column even if the previous popup was very tall.
+            self.composer.setFixedSize(inner_width, 180)
+            self._menu_chrome_height = self._refresh_action_layout().height() - self.composer.height()
+            self.setMinimumHeight(self._menu_chrome_height + 180)
+        chrome = self._menu_chrome_height
+        target = height or chrome + 300
+        body_height = max(180, min(target, available_height) - chrome)
+        self.composer.setFixedSize(inner_width, body_height)
+        self.resize(self._refresh_action_layout())
 
     def resize_from_handle(self, width, height):
-        screen = QGuiApplication.screenAt(QCursor.pos()) or self.screen()
-        area = screen.availableGeometry()
-        width = max(self.minimumWidth(), min(int(width), area.right()-self.x()+1))
-        height = max(self.minimumHeight(), min(int(height), area.bottom()-self.y()+1))
-        self.resize(width, height)
+        area = self.screen().availableGeometry()
+        width = min(int(width), area.right() - self.x() + 1, area.width() - 4)
+        limit = min(area.bottom() - self.y() + 1, area.height() - 20)
+        self._layout_menu(width, int(height), limit)
+        # Only explicit drags are preferences. Qt also resizes the popup during
+        # construction, positioning, DPI changes and temporary screen fitting.
         CompanionMenu._user_resized = True
-        CompanionMenu._last_size = QSize(self.width(), self.height())
+        CompanionMenu._last_size = self.size()
 
     def move_menu_to(self, point, origin, menu_origin):
         delta = point-origin
@@ -607,21 +602,13 @@ class CompanionMenu(QMenu):
         self.move(x, y)
 
     def fit_available_height(self, available_height=None):
-        # Keep tabs and menu commands reachable; only the tool body scrolls.
-        if available_height is None:
-            screen = QGuiApplication.screenAt(QCursor.pos()) or self.screen()
-            available_height = screen.availableGeometry().height()
-        self.ensurePolished()
-        chrome = getattr(self, '_menu_chrome_height', max(0, self.sizeHint().height()-self.composer.height()))
-        self._menu_chrome_height = chrome
-        height = max(180, min(300, available_height-chrome-20))
-        if not CompanionMenu._user_resized:
-            self.composer.setFixedHeight(height)
-            self.setMinimumHeight(max(180, chrome+150))
-            self.resize(self.width(), chrome+height)
-            CompanionMenu._last_size = QSize(self.width(), chrome+height)
-        self._menu_chrome_height = chrome
-        self.sync_resizable_content()
+        screen = QGuiApplication.screenAt(QCursor.pos()) or self.screen()
+        area = screen.availableGeometry()
+        saved = CompanionMenu._last_size
+        width = min(saved.width(), area.width() - 4)
+        height = saved.height() if CompanionMenu._user_resized else None
+        limit = min(available_height or area.height(), area.height()) - 20
+        self._layout_menu(width, height, limit)
 
     def focus_chat(self):
         if self.isVisible() and self.tabs.currentIndex() == 0 and self.chat_input.isEnabled():

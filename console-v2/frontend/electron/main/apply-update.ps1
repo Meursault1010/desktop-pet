@@ -75,22 +75,39 @@ function Read-ReleaseManifest([string]$Directory, [string]$Version) {
     return $manifest
 }
 
+function Get-UpdateStreamHash([IO.Stream]$Stream) {
+    # Inherited PowerShell module paths can hide Get-FileHash on Windows 5.1.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($Stream)).Replace('-', '') }
+    finally { $sha.Dispose() }
+}
+
+function Get-UpdateFileHash([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try { return Get-UpdateStreamHash $stream }
+    finally { $stream.Dispose() }
+}
+
 function Expand-AppArchive([string]$ArchivePath, [string]$ExpectedHash, [string]$Destination) {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $file = [IO.File]::Open($ArchivePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     try {
-        if ((Get-FileHash -InputStream $file -Algorithm SHA256).Hash -ne $ExpectedHash) {
+        if ((Get-UpdateStreamHash $file) -ne $ExpectedHash) {
             throw 'The downloaded ZIP failed its SHA-256 check.'
         }
         $file.Position = 0
         $zip = [IO.Compression.ZipArchive]::new($file, [IO.Compression.ZipArchiveMode]::Read, $true)
         try {
             $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $expanded = 0L
             foreach ($entry in $zip.Entries) {
+                $expanded += $entry.Length
+                if ($expanded -gt 3GB) { throw 'Expanded update is too large.' }
                 $name = $entry.FullName.Replace('\', '/')
                 $parts = $name.TrimEnd('/').Split('/')
-                if ($parts[0] -cne 'yuki-win32-x64' -or ($parts.Length -eq 1 -and -not $name.EndsWith('/'))) {
+                if ($parts[0] -cne 'yuki-win32-x64' -or ($parts.Length -eq 1 -and -not $name.EndsWith('/')) -or
+                    ($parts.Length -gt 1 -and $parts[1] -match '^(setup-install\.ini|enable-local-model|unins\d+\..+|\.yuki-update-files\.txt)$')) {
                     throw "Entry outside Yuki's package directory: $name"
                 }
                 foreach ($part in $parts) {
@@ -114,7 +131,7 @@ function Expand-AppArchive([string]$ArchivePath, [string]$ExpectedHash, [string]
 function Preserve-Model([string]$OldApp, [string]$NewApp, [string]$ModelHash) {
     $oldModel = Join-Path $OldApp $modelRelativePath
     if (-not [IO.File]::Exists($oldModel)) { return }
-    if ((Get-FileHash -LiteralPath $oldModel -Algorithm SHA256).Hash -ne $ModelHash) {
+    if ((Get-UpdateFileHash $oldModel) -ne $ModelHash) {
         throw 'The installed model is incompatible with the new release.'
     }
     $newModel = Join-Path $NewApp $modelRelativePath
@@ -124,7 +141,7 @@ function Preserve-Model([string]$OldApp, [string]$NewApp, [string]$ModelHash) {
         New-Item -ItemType HardLink -Path $newModel -Target $oldModel | Out-Null
     } catch {
         [IO.File]::Copy($oldModel, $newModel)
-        if ((Get-FileHash -LiteralPath $newModel -Algorithm SHA256).Hash -ne $ModelHash) {
+        if ((Get-UpdateFileHash $newModel) -ne $ModelHash) {
             throw 'The copied model failed its SHA-256 check.'
         }
     }
@@ -209,7 +226,7 @@ function Restore-UpdateExecutable($Entry, $Item, [string]$From, [string]$To) {
     if (-not [IO.File]::Exists($From)) { throw [IO.InvalidDataException]::new('Base executable is missing.') }
     $original = [IO.File]::Open($From, 'Open', 'Read', 'Read')
     try {
-        if ($original.Length -ne $Item.size -or (Get-FileHash -InputStream $original -Algorithm SHA256).Hash -ne $Item.baseSha256) {
+        if ($original.Length -ne $Item.size -or (Get-UpdateStreamHash $original) -ne $Item.baseSha256) {
             throw [IO.InvalidDataException]::new('Base executable was modified.')
         }
         $blocks = [Collections.Generic.HashSet[int]]::new()
@@ -251,7 +268,7 @@ function Expand-AppDelta([string]$ArchivePath, [string]$ExpectedHash, [string]$I
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $file = [IO.File]::Open($ArchivePath, 'Open', 'Read', 'Read')
     try {
-        if ((Get-FileHash -InputStream $file -Algorithm SHA256).Hash -ne $ExpectedHash) { throw 'Invalid delta SHA-256.' }
+        if ((Get-UpdateStreamHash $file) -ne $ExpectedHash) { throw 'Invalid delta SHA-256.' }
         $file.Position = 0
         $zip = [IO.Compression.ZipArchive]::new($file, 'Read', $true)
         try {
@@ -360,6 +377,30 @@ function Write-SetupUpdateFiles([string]$Install, [string]$Destination,
     [IO.File]::WriteAllLines((Join-Path $Destination '.yuki-update-files.txt'), [string[]]@($Added), [Text.UTF8Encoding]::new($true))
 }
 
+function Restore-SetupLayout([string]$Install, [string]$Destination) {
+    # The portable archive has the same application files, but Setup owns
+    # the local uninstaller, its registration and any optional model flag.
+    $launcher = Join-Path $Destination 'install-yuki.ps1'
+    if ([IO.File]::Exists($launcher)) { [IO.File]::Delete($launcher) }
+    $current = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $added = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in [IO.Directory]::EnumerateFiles($Destination, '*', 'AllDirectories')) {
+        $relative = $file.Substring($Destination.Length + 1).Replace('\','/')
+        $null = $current.Add($relative)
+        if (-not [IO.File]::Exists((Join-Path $Install $relative))) { $null = $added.Add($relative) }
+    }
+    $discard = [Collections.Generic.HashSet[string]]::new($current, [StringComparer]::OrdinalIgnoreCase)
+    # These runtime trees must come entirely from the verified build. Mixing
+    # old Python/DLL versions or obsolete renderer chunks can break startup.
+    foreach ($tree in @('resources/pet/python', 'resources/app', 'resources/ocr')) {
+        $null = $discard.Add($tree)
+    }
+    $null = $discard.Add('install-yuki.ps1')
+    $null = $discard.Add($modelRelativePath.Replace('\','/'))
+    Copy-LocalUpdateFiles $Install $Destination $Install $discard
+    Write-SetupUpdateFiles $Install $Destination $current $added
+}
+
 function Set-SetupDisplayVersion([string]$Install, [string]$Version) {
     # This is the AppId declared in installer/yuki.iss.
     $registryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{0C2748F9-59A4-49FA-ADC3-B442D6AC6937}_is1'
@@ -371,10 +412,15 @@ function Set-SetupDisplayVersion([string]$Install, [string]$Version) {
 
 function Start-Yuki([string]$Directory, [string]$ReadyFile = '') {
     $previousReadyFile = $env:YUKI_UPDATE_READY_FILE
+    $previousBackground = $env:YUKI_BACKGROUND_UPDATE
     try {
         $env:YUKI_UPDATE_READY_FILE = $ReadyFile
+        if ($request.automatic) { $env:YUKI_BACKGROUND_UPDATE = '1' }
         return Start-Process -FilePath (Join-Path $Directory 'yuki.exe') -WorkingDirectory $Directory -WindowStyle Hidden -PassThru
-    } finally { $env:YUKI_UPDATE_READY_FILE = $previousReadyFile }
+    } finally {
+        $env:YUKI_UPDATE_READY_FILE = $previousReadyFile
+        $env:YUKI_BACKGROUND_UPDATE = $previousBackground
+    }
 }
 
 function Wait-ForStartup([Diagnostics.Process]$Process, [string]$ReadyFile) {
@@ -402,8 +448,8 @@ function Remove-RepeatedBackupFiles([string]$Backup, [string]$Reference) {
             } elseif ($entry.PSIsContainer) {
                 if (-not (Remove-RepeatedBackupFiles $entry.FullName $peer.FullName)) { $empty = $false }
             } elseif ($entry.Length -eq $peer.Length -and
-                (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash -ceq
-                (Get-FileHash -LiteralPath $peer.FullName -Algorithm SHA256).Hash) {
+                (Get-UpdateFileHash $entry.FullName) -ceq
+                (Get-UpdateFileHash $peer.FullName)) {
                 [IO.File]::Delete($entry.FullName)
             } else {
                 $empty = $false
@@ -507,14 +553,18 @@ try {
     $oldProcess = Get-Process -Id $oldProcessId -ErrorAction SilentlyContinue
     if ($oldProcess -and -not $oldProcess.HasExited) {
         try {
-            if (-not (Join-Path $installDir 'yuki.exe').Equals($oldProcess.MainModule.FileName, $comparison)) {
+            # The process may have been launched via an 8.3 short path.
+            $runningExe = [IO.Path]::GetFullPath($oldProcess.MainModule.FileName)
+            if (-not (Join-Path $installDir 'yuki.exe').Equals($runningExe, $comparison)) {
                 throw 'The running process does not match this installation.'
             }
         } catch {
             if (-not $oldProcess.HasExited) { throw }
         }
     }
-    $restartOld = $true
+    # A preflight failure must not restart an app that is still running
+    # (including one about to retry with the full package).
+    $restartOld = -not $oldProcess -or $oldProcess.HasExited
 
     $parent = Split-Path -Parent $installDir
     $suffix = [Guid]::NewGuid().ToString('N').Substring(0, 12)
@@ -529,9 +579,11 @@ try {
     Write-UpdateLog "Preparing Yuki $targetVersion in $workDirectory"
     Write-InstallProgress 'verifying'
     $failureMessage = '更新包校验或解压失败。请检查磁盘空间后重试。'
+    if ([bool]$request.setupInstall -ne [IO.File]::Exists((Join-Path $installDir 'setup-install.ini'))) {
+        throw 'Update plan does not match the installation type.'
+    }
     if ($request.baseVersion) {
-        if ($request.baseVersion -cne $currentApp.version -or
-            [bool]$request.setupInstall -ne [IO.File]::Exists((Join-Path $installDir 'setup-install.ini'))) {
+        if ($request.baseVersion -cne $currentApp.version) {
             throw 'Delta plan does not match the installed app.'
         }
         [IO.Directory]::CreateDirectory($candidate) | Out-Null
@@ -539,14 +591,12 @@ try {
             Expand-AppDelta $archive $sha256 $installDir $candidate $currentApp.version $targetVersion ([bool]$request.setupInstall)
         } catch [System.IO.InvalidDataException] {
             $failureStatus = 'base-mismatch'
-            $failureMessage = if ($request.setupInstall) {
-                '现有程序文件与增量包不匹配。请重新检查更新，再下载 Setup 并选择升级。'
-            } else { '现有程序文件与增量包不匹配。重新检查更新可改用完整包。' }
+            $failureMessage = '现有程序文件与增量包不匹配。重新检查更新可改用完整包。'
             throw
         }
     } else {
-        if ([IO.File]::Exists((Join-Path $installDir 'setup-install.ini'))) { throw 'Setup requires a delta package.' }
         Expand-AppArchive $archive $sha256 $workDirectory
+        if ($request.setupInstall) { Restore-SetupLayout $installDir $candidate }
     }
     $newApp = Read-AppPackage $candidate
     if ($newApp.version -cne $targetVersion) { throw 'Version in the archive does not match the update plan.' }
@@ -561,7 +611,19 @@ try {
     $failureMessage = '无法写入 Yuki 的安装目录。请检查目录权限后重试。'
     Grant-SandboxRead $candidate
 
+    if ($request.automatic -and $oldProcess -and -not $oldProcess.HasExited) {
+        # A conversation may have started during preparation. Electron checks
+        # for idle a second time before it grants permission to switch.
+        Write-InstallProgress 'waiting'
+        $permission = Join-Path $stage 'allow-switch'
+        while (-not $oldProcess.HasExited) {
+            if ([IO.File]::Exists($permission) -and [IO.File]::ReadAllText($permission) -eq [string]$oldProcessId) { break }
+            Start-Sleep -Milliseconds 500
+        }
+        if ($oldProcess.HasExited) { $restartOld = $false; throw 'Application closed before update was approved.' }
+    }
     $failureMessage = 'Yuki 未完全退出。请关闭 Yuki 后重试。'
+    $restartOld = $true
     Write-InstallProgress 'switching'
     if (-not (Wait-ForExit $oldProcess 60000)) { throw 'The running Yuki did not exit.' }
     $failureMessage = '无法替换程序文件。请关闭占用程序目录的窗口后重试。'
@@ -579,7 +641,9 @@ try {
         if ($request.setupInstall) {
             Set-SetupDisplayVersion $installDir $targetVersion
             # Setup's uninstaller owns only the active app directory.
-            if ((Split-Path -Parent $oldDirectory).Equals($parent, $comparison) -and
+            if (-not $request.baseVersion) {
+                Complete-RollbackBackup $installDir $oldDirectory
+            } elseif ((Split-Path -Parent $oldDirectory).Equals($parent, $comparison) -and
                 (Split-Path -Leaf $oldDirectory) -cmatch '^\.yuki-previous-[a-f0-9]{12}$' -and
                 -not (Test-ReparsePoint $oldDirectory)) {
                 Remove-Item -LiteralPath $oldDirectory -Recurse -ErrorAction Stop

@@ -2,6 +2,7 @@ import {useEffect, useState} from 'react';
 import {Download, RefreshCw, RotateCw} from 'lucide-react';
 import {host} from '../host';
 import type {UpdateStatus} from '../host/types';
+import {Toggle} from './SettingControls';
 
 function formatSize(bytes?: number) {
   if (!bytes || bytes < 0) return '';
@@ -17,14 +18,15 @@ function statusText(status: UpdateStatus) {
     case 'available': return ['发现新版本' + version, status.manual ? '请下载 Setup 并选择升级' :
       [status.incremental && '增量更新', formatSize(status.size)].filter(Boolean).join(' ')].filter(Boolean).join(' · ');
     case 'downloading': return status.progress === 100 ? '正在准备更新…' : '正在下载更新…';
-    case 'ready': return `新版${version} 已下载并校验，点击「安装更新」后自动重启`;
+    case 'ready': return status.automatic ? `新版${version} 已就绪，收起工作台后会在空闲时自动安装` : `新版${version} 已下载并校验，点击「安装更新」后自动重启`;
     case 'installing':
       if (status.installStep === 'verifying') return '正在校验文件并准备新版…';
       if (status.installStep === 'preparing') return '正在处理模型和安装权限…';
+      if (status.installStep === 'waiting') return '准备完成，收起工作台后会在空闲时重启';
       return '正在切换版本并重启…';
     case 'error': return status.message || '更新失败，请重试。';
     case 'unsupported': return status.message || '请在 Windows 发布版中使用更新功能';
-    default: return '可检查是否有新版本';
+    default: return status.automatic ? '将自动检查并下载正式版，优先使用增量包' : '可检查是否有新版本';
   }
 }
 
@@ -64,6 +66,15 @@ export function AppUpdateSettings() {
   const ActionIcon = download ? Download : install ? RotateCw : RefreshCw;
   const progress = status?.progress;
 
+  async function changeAutomatic(enabled:boolean) {
+    if (!host?.updateAutomatic || locked) return;
+    setBusy(true);
+    setRequestError('');
+    try { setStatus(await host.updateAutomatic(enabled)); }
+    catch { setRequestError('无法保存更新偏好，请重试。'); }
+    finally { setBusy(false); }
+  }
+
   async function runAction() {
     if (!action || locked) return;
     setBusy(true);
@@ -78,7 +89,12 @@ export function AppUpdateSettings() {
     }
   }
 
-  return (
+  return (<>
+    {host?.updateAutomatic && status && phase !== 'unsupported' && (
+      <Toggle label="自动更新" checked={!!status.automatic} disabled={locked}
+        description="启动时和每 12 小时检查一次。收起工作台，电脑空闲 2 分钟后自动安装并重启。聊天、翻译和模型任务期间会等待。"
+        onChange={enabled=>void changeAutomatic(enabled)}/>
+    )}
     <div className="setting-row app-update-row">
       <span>
         <strong>版本更新</strong>
@@ -98,6 +114,6 @@ export function AppUpdateSettings() {
           <ActionIcon aria-hidden="true" size={15} />{actionLabel}
         </button>
       )}
-    </div>
+    </div></>
   );
 }

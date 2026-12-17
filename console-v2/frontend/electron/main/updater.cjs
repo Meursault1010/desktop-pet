@@ -1,9 +1,9 @@
 'use strict';
 
-const {spawn} = require('node:child_process');
+const execFile = require('node:util').promisify(require('node:child_process').execFile);
 const {createHash} = require('node:crypto');
 const fs = require('node:fs/promises');
-const {constants, createWriteStream, realpathSync} = require('node:fs');
+const {constants, createWriteStream, realpathSync, existsSync} = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {Readable, Transform} = require('node:stream');
@@ -41,6 +41,26 @@ function processIsRunning(pid) {
   }
 }
 
+async function launchHelper(stage) {
+  // DETACHED_PROCESS can make Windows PowerShell exit before the script runs.
+  // A direct non-detached child can in turn die with Node's Windows job.
+  // Use a short-lived launcher and track the independent helper by its real PID.
+  // The command is constant. Paths (including non-ASCII names) only enter via cwd.
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass'];
+  const command = "$ErrorActionPreference='Stop'; " +
+    "$helper = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden " +
+    "-WorkingDirectory $PWD.Path -PassThru -ArgumentList '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\\apply-update.ps1 -Plan .\\plan.json'; " +
+    '[Console]::Write($helper.Id)';
+  const env = {...process.env};
+  for (const key of Object.keys(env)) if (key.toLowerCase() === 'psmodulepath') delete env[key];
+  const {stdout} = await execFile(powershell, [...args, '-Command', command],
+    {cwd:stage, windowsHide:true, timeout:15000, env});
+  const pid = Number(stdout.trim());
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Missing updater PID');
+  return pid;
+}
+
 class UpdateError extends Error {}
 
 function releaseAsset(release, current, setupInstall = false, fullOnly = false) {
@@ -63,8 +83,8 @@ function releaseAsset(release, current, setupInstall = false, fullOnly = false) 
   const full = assetByName(`yuki-win32-x64-v${version}.zip`);
   const delta = !fullOnly && assetByName(`yuki-update-x64-v${current}-to-v${version}.zip`);
   if (delta && (!full || delta.size < full.size)) return {...delta, baseVersion: current};
-  if (setupInstall && assetByName(`yuki-setup-x64-v${version}.exe`)) return {version, manual: true};
-  if (setupInstall || !full) {
+  if (!full && setupInstall && assetByName(`yuki-setup-x64-v${version}.exe`)) return {version, manual: true};
+  if (!full) {
     throw new UpdateError('新版暂不支持应用内安装，请前往 GitHub 发布页下载。');
   }
   return full;
@@ -88,7 +108,7 @@ async function assetResponse(url, signal) {
 }
 
 class Updater {
-  constructor({app, changed, log, quit, enabled, setupInstall = false}) {
+  constructor({app, changed, log, quit, enabled, setupInstall = false, canRestart = () => false}) {
     this.changed = changed;
     this.log = log;
     this.quit = quit;
@@ -98,11 +118,41 @@ class Updater {
     this.userData = app.getPath('userData');
     this.marker = path.join(this.userData, 'pending-update.json');
     this.fallback = path.join(this.userData, 'update-fallback.json');
+    this.optOut = path.join(this.userData, 'manual-updates');
+    this.automatic = !existsSync(this.optOut);
+    this.canRestart = canRestart;
     this.state = {phase: this.enabled ? 'idle' : 'unsupported', currentVersion: app.getVersion()};
   }
 
   snapshot() {
-    return {...this.state};
+    return {...this.state, automatic: this.automatic};
+  }
+
+  async setAutomatic(value) {
+    if (typeof value !== 'boolean' || !this.enabled || this.stopped || this.state.phase === 'installing') return this.snapshot();
+    if (value) await fs.rm(this.optOut, {force:true});
+    else await fs.writeFile(this.optOut, 'manual', {flag:'w'});
+    this.automatic = value;
+    clearTimeout(this.idleTimer);
+    this.changed(this.snapshot());
+    if (value) {
+      if (this.state.phase === 'ready') this.scheduleInstall();
+      else void this.check(true);
+    }
+    return this.snapshot();
+  }
+
+  scheduleInstall() {
+    clearTimeout(this.idleTimer);
+    if (this.stopped || !this.automatic || this.state.phase !== 'ready') return;
+    this.idleTimer = setTimeout(() => void this.tryAutoInstall(), 15000);
+    this.idleTimer.unref();
+  }
+
+  async tryAutoInstall() {
+    if (this.stopped || !this.automatic || this.state.phase !== 'ready') return;
+    if (!this.canRestart()) return this.scheduleInstall();
+    return this.install(true);
   }
 
   set(phase, details = {}) {
@@ -138,8 +188,10 @@ class Updater {
       if (readyFile && path.basename(readyFile) === 'startup-ready'
           && sameDirectory(path.dirname(readyFile), pending.stage) && pending.version === this.state.currentVersion) {
         await fs.writeFile(readyFile, String(process.pid), {flag: 'wx'});
-        // Older helpers do not record their PID and still need time to commit.
-        if (!pending.helperPid) pending.legacyReadyAt = Date.now();
+        // Preparing and waiting for idle can outlast the helper timeout. Start
+        // its commit window here, in memory only, after confirming this launch.
+        if (pending.helperPid) pending.startedAt = Date.now();
+        else pending.legacyReadyAt = Date.now();
       }
       await this.observeResult(pending);
     }
@@ -179,6 +231,10 @@ class Updater {
         // Switching off a bad patch must survive quitting the app between retries.
         await fs.writeFile(this.fallback, JSON.stringify({from:this.state.currentVersion,to:pending.version,
           installDir:this.installDir})).catch(()=>{});
+        if (this.automatic && !this.stopped && pending.incremental) {
+          this.set('idle');
+          return this.check(true);
+        }
       }
       this.set('error', {version:pending.version,message: String(result?.message || '安装未完成，请重新检查更新。').slice(0, 250)});
     }
@@ -193,7 +249,7 @@ class Updater {
 
   async check(background = false) {
     if (!this.enabled || this.stopped || ['checking', 'downloading', 'installing'].includes(this.state.phase)
-        || (background && ['ready', 'error'].includes(this.state.phase))) return this.snapshot();
+        || (background && !this.automatic)) return this.snapshot();
     if (this.state.phase === 'ready') return this.snapshot();
     const previous = this.state;
     this.set('checking');
@@ -210,8 +266,10 @@ class Updater {
       if (this.stopped) return this.snapshot();
       this.asset = asset;
       if (!asset) return this.set('current');
-      return this.set('available', {version: asset.version, size: asset.size,
+      const available = this.set('available', {version: asset.version, size: asset.size,
         manual: asset.manual, incremental: Boolean(asset.baseVersion)});
+      if (this.automatic && !asset.manual) return this.download();
+      return available;
     } catch (error) {
       if (this.stopped) return this.snapshot();
       if (background) return this.set(previous.phase, previous);
@@ -260,7 +318,9 @@ class Updater {
         return this.snapshot();
       }
       this.downloaded = {stage, archive, version, sha256, baseVersion};
-      return this.set('ready', {version, size, incremental, progress: 100});
+      const ready = this.set('ready', {version, size, incremental, progress: 100});
+      this.scheduleInstall();
+      return ready;
     } catch (error) {
       if (stage) await this.removeStage(stage);
       if (this.stopped) return this.snapshot();
@@ -271,8 +331,9 @@ class Updater {
     }
   }
 
-  async install() {
+  async install(automatic = false) {
     if (this.stopped || this.state.phase !== 'ready' || !this.downloaded) return this.snapshot();
+    clearTimeout(this.idleTimer);
     const {stage, ...download} = this.downloaded;
     this.set('installing', {version: download.version, installStep: 'verifying'});
     try {
@@ -281,29 +342,16 @@ class Updater {
       await fs.access(path.dirname(this.installDir), constants.W_OK);
       await fs.copyFile(path.join(__dirname, 'apply-update.ps1'), helper);
       await fs.writeFile(plan, JSON.stringify({...download, pid: process.pid, installDir: this.installDir,
-        setupInstall: this.setupInstall, showProgress: true}));
+        setupInstall: this.setupInstall, showProgress: true, automatic}));
       if (this.stopped) throw new Error('App is exiting');
-      const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
-      const output = await fs.open(path.join(stage, 'helper.log'), 'a');
-      let child;
-      try {
-        child = spawn(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helper, '-Plan', plan],
-          {cwd: stage, detached: true, windowsHide: true, stdio: ['ignore', output.fd, output.fd]});
-        await new Promise((resolve, reject) => {
-          child.once('spawn', resolve);
-          child.once('error', reject);
-        });
-      } finally {
-        await output.close();
-      }
-      await fs.writeFile(this.marker, JSON.stringify({
-        stage, version: download.version, startedAt: Date.now(), installDir: this.installDir, helperPid: child.pid,
-      }));
-      child.unref();
+      const helperPid = await launchHelper(stage);
+      const pending = {
+        stage, version: download.version, startedAt: Date.now(), installDir: this.installDir, helperPid,
+        automatic, incremental: Boolean(download.baseVersion),
+      };
+      await fs.writeFile(this.marker, JSON.stringify(pending));
       this.downloaded = null;
-      let exited = false;
-      child.once('exit', () => { exited = true; });
-      void this.watchPreparation(stage, download.version, () => exited || child.exitCode !== null || child.signalCode !== null);
+      void this.watchPreparation(stage, download.version, () => !processIsRunning(helperPid), pending);
       return this.snapshot();
     } catch (error) {
       await fs.unlink(this.marker).catch(() => {});
@@ -313,7 +361,7 @@ class Updater {
     }
   }
 
-  async watchPreparation(stage, version, hasExited) {
+  async watchPreparation(stage, version, hasExited, pending = {stage, version}) {
     const stepFile = path.join(stage, 'install-progress');
     while (!this.stopped) {
       const progress = await fs.readFile(stepFile, 'utf8').catch(() => '');
@@ -321,26 +369,29 @@ class Updater {
       const stageResult = await fs.readFile(path.join(stage, resultFile), 'utf8').catch(() => '');
       if (this.stopped) return;
       if (stageResult) {
-        await this.observeResult({stage, version, startedAt: Date.now()});
+        await this.observeResult(pending);
         return;
       }
       if (hasExited()) {
         // The helper can atomically publish the final result between the read
         // above and the exit event. Keep the base-mismatch diagnosis in that race.
         if (await fs.stat(path.join(stage,resultFile)).catch(()=>null)) {
-          await this.observeResult({stage,version});
+          await this.observeResult(pending);
           return;
         }
         await fs.unlink(this.marker).catch(() => {});
         this.set('error', {version, message: '更新程序提前退出，当前版本仍可使用。请重新检查更新或运行新版 Setup 升级。'});
         return;
       }
-      const match = /^(verifying|preparing|switching) (-1|\d{1,2})$/.exec(progress);
+      const match = /^(verifying|preparing|waiting|switching) (-1|\d{1,2})$/.exec(progress);
       if (match) {
         const installStep = match[1];
         const percent = Number(match[2]);
         if (this.state.installStep !== installStep || this.state.progress !== (percent < 0 ? undefined : percent)) {
           this.set('installing', {version, installStep, progress: percent < 0 ? undefined : percent});
+        }
+        if (installStep === 'waiting' && pending.automatic && this.canRestart()) {
+          await fs.writeFile(path.join(stage,'allow-switch'),String(process.pid),{flag:'wx'}).catch(()=>{});
         }
         if (installStep === 'switching') {
           this.quit();
@@ -358,6 +409,7 @@ class Updater {
   stop() {
     this.stopped = true;
     clearTimeout(this.initialCheck);
+    clearTimeout(this.idleTimer);
     clearTimeout(this.resultTimer);
     clearInterval(this.interval);
     this.controller?.abort();

@@ -93,9 +93,49 @@ export function AssistantWorkspace({lyric=workbenchLyrics[0],active:visible=true
   const [files,setFiles]=useState<ChatAttachment[]>([]),[attaching,setAttaching]=useState(false);
   const [attachmentReview,setAttachmentReview]=useState<PendingAttachmentReview|null>(null);
   const [attachmentChecking,setAttachmentChecking]=useState(false);
+  const hasPendingInput=!!draft||files.length>0||!!attachmentReview||attachmentChecking||attaching||busy;
+  useEffect(()=>{
+    host?.updateDraft?.(hasPendingInput);
+    return ()=>host?.updateDraft?.(false);
+  },[hasPendingInput]);
   const [retry,setRetry]=useState<null|{kind:'send'}|{kind:'regenerate';id:string}>(null);
+  const draftRevision=useRef(0);
+  function editDraft(value:string){
+    draftRevision.current++;
+    setAttachmentReview(null);
+    if(retry?.kind==='send')setRetry(null);
+    setDraft(value);
+  }
   const historyToggleRef=useRef<HTMLButtonElement>(null),historyPanelRef=useRef<HTMLElement>(null);
-  async function addFiles(){if(!host?.aiAttach)return;setAttachmentReview(null);setAttaching(true);setError('');try{const added=await host.aiAttach();if(mounted.current){if(files.length+added.length>4)setError('每条消息最多 4 个附件，请先移除部分附件');else setFiles(previous=>[...previous,...added]);}}catch(e){if(mounted.current)setError(readableError(e));}finally{if(mounted.current)setAttaching(false);}}
+  async function refreshHistoryAttachments(){
+    // Adding files can evict earlier ones even when they are later removed from the composer.
+    const base=session;
+    if(!host?.conversations||!base.some(turn=>turn.attachments?.length))return;
+    const latest=await host.conversations();
+    if(!mounted.current||session!==base||latest.activeId!==activeId.current)return;
+    const byId=new Map(latest.messages.map(turn=>[turn.id,turn.attachments]));
+    session=base.map(turn=>{
+      if(!turn.attachments?.length||!byId.has(turn.id))return turn;
+      const ids=turn.attachments.filter(id=>byId.get(turn.id)?.includes(id));
+      return ids.length===turn.attachments.length?turn:{...turn,attachments:ids};
+    });
+    setMessages(session);
+  }
+  async function addFiles(){
+    if(!host?.aiAttach)return;
+    setAttachmentReview(null);setAttaching(true);setError('');
+    try{
+      const added=await host.aiAttach();
+      if(!mounted.current)return;
+      if(files.length+added.length>4)setError('每条消息最多 4 个附件，请先移除部分附件');
+      else setFiles(previous=>[...previous,...added]);
+    }catch(e){if(mounted.current)setError(readableError(e));}
+    finally{
+      try{await refreshHistoryAttachments();}
+      catch(e){if(mounted.current)setError(readableError(e));}
+      if(mounted.current)setAttaching(false);
+    }
+  }
   async function changeMode(id:string,mode:AttachmentMode){
     if(!host?.aiAttachMode)return;
     setAttachmentReview(null);
@@ -110,7 +150,7 @@ export function AssistantWorkspace({lyric=workbenchLyrics[0],active:visible=true
   const [historyPending,setHistoryPending]=useState(false),[historyNotice,setHistoryNotice]=useState('');
   const activeId=useRef('');
   const stored=!!host?.conversations&&!!host?.conversationStore;
-  const historyBusy=busy||historyPending||attachmentChecking||(stored&&!snapshot);
+  const historyBusy=busy||historyPending||attaching||attachmentChecking||(stored&&!snapshot);
   const persistenceLabel=!supported?'当前环境不可用':!stored?'会话记录不可用':snapshot?.persistence===false?'仅保留在本次运行':snapshot?'保存在本机':'正在读取';
   function apply(value:ConversationSnapshot|null){
     if(!value)return;
@@ -270,9 +310,18 @@ export function AssistantWorkspace({lyric=workbenchLyrics[0],active:visible=true
     finally{active.current='';if(mounted.current){setBusy(false);setPartial('');setPhase('');}}
   }
   async function completeSend(next:Turn[],text:string,sentFiles:ChatAttachment[],attachmentApproval?:string,omittedIds:string[]=[],filesToKeep:ChatAttachment[]=[]){
+    const sentRevision=draftRevision.current;
     const previous=session;session=next;setMessages(next);setDraft('');setFiles(filesToKeep);setAttachmentReview(null);setError('');setRetry(null);setStick(true);
     try{const answer=await requestReply(next,attachmentApproval,omittedIds);void persist([...next,{id:crypto.randomUUID(),role:'assistant',content:answer}]);}
-    catch(e){session=previous;if(mounted.current){setMessages(previous);setDraft(text);setFiles(sentFiles);setAttachmentReview(null);setRetry({kind:'send'});setError(readableError(e));}}
+    catch(e){
+      session=previous;
+      if(!mounted.current)return;
+      setMessages(previous);setAttachmentReview(null);setError(readableError(e));
+      // A cancelled or failed reply must not overwrite the next draft or attach the old files to it.
+      if(draftRevision.current===sentRevision){
+        setDraft(text);setFiles(sentFiles);setRetry({kind:'send'});
+      }
+    }
   }
   async function send(){
     const text=draft.trim()||(files.length?'请识别并说明这些附件的内容。':'');if(!text||busy||attachmentChecking||attaching||!modelReady||!host?.aiChat)return;
@@ -379,7 +428,7 @@ export function AssistantWorkspace({lyric=workbenchLyrics[0],active:visible=true
     </header>
     <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">{busy?phase:savingModel?'正在保存本地模型':''}</div>
     <div className="chat-transcript" ref={transcript} onScroll={trackScroll}>
-      {!messages.length&&!busy?<div className="chat-empty"><div className="assistant-portrait"><img src="/pet-preview.png" alt="雪"/></div><span className="assistant-empty-lyric">{lyric.text}<small>{lyric.artist} · {lyric.song}</small></span><h2>想和雪聊些什么？</h2><p>聊聊今天，也可以发来图片或文档。</p><div className="suggestion-chips">{['今天过得怎么样？','陪我休息一会儿','介绍一下你自己'].map(text=><button key={text} disabled={!supported||busy} onClick={()=>setDraft(text)}>{text}</button>)}</div></div>:messages.map((item,i)=><TurnRow key={item.id} item={item} last={i===messages.length-1} busy={busy} ready={modelReady} onCopy={onCopy} onRegenerate={onRegenerate} onRemove={onRemove}/>)}
+      {!messages.length&&!busy?<div className="chat-empty"><div className="assistant-portrait"><img src="/pet-preview.png" alt="雪"/></div><span className="assistant-empty-lyric">{lyric.text}<small>{lyric.artist} · {lyric.song}</small></span><h2>想和雪聊些什么？</h2><p>聊聊今天，也可以发来图片或文档。</p><div className="suggestion-chips">{['今天过得怎么样？','陪我休息一会儿','介绍一下你自己'].map(text=><button key={text} disabled={!supported||busy} onClick={()=>editDraft(text)}>{text}</button>)}</div></div>:messages.map((item,i)=><TurnRow key={item.id} item={item} last={i===messages.length-1} busy={busy} ready={modelReady} onCopy={onCopy} onRegenerate={onRegenerate} onRemove={onRemove}/>)}
       {busy&&<div className="chat-turn assistant"><span>{phase}</span><div className="chat-body"><p>{partial||'…'}</p></div></div>}<div ref={end}/>
       {!stick&&<button type="button" className="chat-jump" onClick={()=>{setStick(true);end.current?.scrollIntoView({block:'nearest'});}}>回到最新</button>}
     </div>
@@ -397,7 +446,7 @@ export function AssistantWorkspace({lyric=workbenchLyrics[0],active:visible=true
         <small className="chat-attachment-review-note">过去对话中仍保留在上下文里的附件也会再次发送；可在此逐项移除。Yuki 不审核接收方的数据处理方式。</small>
       </section>}
       {!!files.length&&<div className="chat-file-list composer-attachments" aria-label="待发送附件">{files.map(file=><div className="chat-file" key={file.id}>{file.preview?<img src={file.preview} alt={file.name}/>:<FileText size={18}/>}<span title={file.name}>{file.name}<small>{file.kind==='image'?`图片 · ${file.characters?`OCR 提取 ${file.characters} 字符`:'未识别到文字'}`:`${file.characters} 字符${file.truncated?' · 已截取':''}`}</small></span>{file.kind==='image'&&<select className="chat-file-mode" aria-label={`${file.name} 的发送方式`} value={file.imageMode||'both'} disabled={busy||attachmentChecking||!!attachmentReview||!host?.aiAttachMode} onChange={e=>void changeMode(file.id,e.target.value as AttachmentMode)}><option value="both">文字 + 图片</option><option value="text">只发文字</option><option value="image">只发图片</option></select>}<button className="icon-button" disabled={busy||attachmentChecking||!!attachmentReview} aria-label={`移除 ${file.name}`} onClick={()=>{setAttachmentReview(null);setFiles(list=>list.filter(f=>f.id!==file.id));}}><X size={14}/></button></div>)}</div>}
-      <textarea aria-label="对话输入" value={draft} maxLength={2000} disabled={!supported||attachmentChecking} onChange={e=>{setAttachmentReview(null);setDraft(e.target.value);}} placeholder={model?'想对雪说些什么？':'连接模型后，开始聊天…'} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&!busy){e.preventDefault();void send();}}}/>
+      <textarea aria-label="对话输入" value={draft} maxLength={2000} disabled={!supported||attachmentChecking} onChange={e=>editDraft(e.target.value)} placeholder={model?'想对雪说些什么？':'连接模型后，开始聊天…'} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&!busy){e.preventDefault();void send();}}}/>
       <div className="chat-composer-tools"><div className="composer-left"><button className="icon-button" title="添加图片或文档" aria-label="添加图片或文档" disabled={busy||attachmentChecking||!!attachmentReview||attaching||!host?.aiAttach||files.length>=4} onClick={()=>void addFiles()}><Paperclip size={17}/></button><span>{attaching?'正在读取附件…':attachmentChecking?'正在检查附件…':'Enter 发送 · Shift + Enter 换行'}</span></div><div className="composer-right">
         <ComposerModelPicker models={models} value={model} disabled={busy||connecting||savingModel||attachmentChecking||!models.length} active={visible}
           savesSelection={savesLocalSelection} onChange={id=>void selectModel(id)}/>

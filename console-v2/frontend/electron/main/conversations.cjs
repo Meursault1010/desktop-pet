@@ -12,10 +12,10 @@ const ARCHIVE_NAME=/^yuki-session-[a-f0-9-]{36}\.json$/;
 function summary(item){
   return {id:item.id,title:item.title,updatedAt:item.updatedAt,count:item.messages?.length??item.count};
 }
-function archiveMessages(raw,item){
+function archiveMessages(raw,item,readMessage){
   const saved=JSON.parse(raw);
   if(saved.id!==item.id||!Array.isArray(saved.messages)||saved.messages.length!==item.count)throw Error('归档内容不完整');
-  return saved.messages.map(message);
+  return saved.messages.map(readMessage);
 }
 function exportText(session){
   // Never export attachment identifiers, previews, local paths or model configuration.
@@ -35,6 +35,15 @@ function message(input){
   if(files?.length)next.files=files;
   return next;
 }
+// A file label survives a restart. Its contents are only available while
+// the current assistant still holds the attachment in its bounded cache.
+function availableMessage(item,hasAttachment){
+  if(!item.attachments)return item;
+  const {attachments,...rest}=item;
+  const live=attachments.filter(id=>hasAttachment?.(id));
+  if(live.length===attachments.length)return item;
+  return live.length?{...rest,attachments:live}:rest;
+}
 function derivedTitle(messages){
   const first=messages.find(item=>item.role==='user');
   const text=String(first?.content||'').replace(/\s+/g,' ').trim();
@@ -42,8 +51,9 @@ function derivedTitle(messages){
 }
 
 class Conversations {
-  constructor(file,{maxSessions=MAX_SESSIONS,log=()=>{},asyncStorage=false}={}){
-    Object.assign(this,{file,maxSessions,log,asyncStorage});
+  constructor(file,{maxSessions=MAX_SESSIONS,log=()=>{},asyncStorage=false,hasAttachment}={}){
+    Object.assign(this,{file,maxSessions,log,asyncStorage,hasAttachment});
+    this.readMessage=hasAttachment?message:input=>availableMessage(message(input));
     this.persistence=true;this.activeId='';this.sessions=[];this.archive=[];this.pending=Promise.resolve();
     this.archiveDir=file+'.archive';
     if(!asyncStorage)this.load();
@@ -73,7 +83,7 @@ class Conversations {
     this.persistence=saved.persistence!==false;
     this.sessions=saved.sessions.filter(item=>item&&typeof item==='object').map(item=>{
       let messages=[];
-      try{messages=item.messages.map(message);}catch{return null;}
+      try{messages=item.messages.map(this.readMessage);}catch{return null;}
       return {id:String(item.id||'').slice(0,80)||randomUUID(),title:String(item.title||'').slice(0,MAX_TITLE)||derivedTitle(messages),updatedAt:Number(item.updatedAt)||Date.now(),messages};
     }).filter(Boolean);
     const archived=Array.isArray(saved.archive)?saved.archive:[];
@@ -108,7 +118,7 @@ class Conversations {
   archiveFile(item){return path.join(this.archiveDir,item.file);}
   loadArchive(item){
     if(item.messages)return item.messages;
-    const read=raw=>archiveMessages(raw,item);
+    const read=raw=>archiveMessages(raw,item,this.readMessage);
     const failed=()=>{throw Error('这段归档暂时无法读取，请检查本机文件。其他对话已保留。');};
     if(this.asyncStorage)return fs.promises.readFile(this.archiveFile(item),'utf8').then(read).catch(failed);
     try{return read(fs.readFileSync(this.archiveFile(item),'utf8'));}catch{return failed();}
@@ -220,8 +230,9 @@ class Conversations {
   }
   find(id,sessions=this.sessions){return sessions.find(item=>item.id===id);}
   snapshot(){
-    const active=this.find(this.activeId);
-    return {persistence:this.persistence,activeId:this.activeId,sessions:this.sessions.map(summary),messages:active?active.messages:[],
+    const messages=this.find(this.activeId)?.messages||[];
+    return {persistence:this.persistence,activeId:this.activeId,sessions:this.sessions.map(summary),
+      messages:this.hasAttachment?messages.map(item=>availableMessage(item,this.hasAttachment)):messages,
       archive:this.archive.map(summary),warning:this.warning||''};
   }
   addSession(draft,id=randomUUID()){

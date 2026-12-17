@@ -58,12 +58,23 @@ async function run({app,window,sidecar,stopAndQuit}) {
       assert.equal(await ui(`document.querySelectorAll('.chat-turn').length`),4);
       const answer=await ask('刚刚我给你准备的是什么茶？只回答茶名。');assert.match(answer,/茉莉/);await capture('ai-memory');
     },90000);
-    await check('stop generation returns the chat to an editable state',async()=>{
+    const checkStop=async (nextDraft='')=>{
       await ui(`(()=>{const input=document.querySelector('textarea[aria-label="对话输入"]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,'请详细介绍你喜欢的十种茶。');input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
       for(let i=0;i<30;i++){if(await ui(`!!document.querySelector('button[aria-label="发送消息"]:not(:disabled)')`))break;await wait(50);}
       assert.ok(await ui(`!!document.querySelector('button[aria-label="发送消息"]:not(:disabled)')`),'the send button never became ready after typing');
       const stopped=await ui(`new Promise(resolve=>{
-        const stop=()=>{const button=document.querySelector('button[aria-label="停止回复"]');if(!button)return false;button.click();return true;};
+        const stop=()=>{
+          const button=document.querySelector('button[aria-label="停止回复"]');
+          if(!button)return false;
+          const draft=${JSON.stringify(nextDraft)};
+          if(draft){
+            const input=document.querySelector('textarea[aria-label="对话输入"]');
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,draft);
+            input.dispatchEvent(new Event('input',{bubbles:true}));
+          }
+          button.click();
+          return true;
+        };
         const observer=new MutationObserver(()=>{if(stop()){observer.disconnect();clearTimeout(timer);resolve(true);}});
         const timer=setTimeout(()=>{observer.disconnect();resolve(false);},2000);
         observer.observe(document.querySelector('.chat-composer'),{subtree:true,childList:true,attributes:true});
@@ -75,8 +86,11 @@ async function run({app,window,sidecar,stopAndQuit}) {
       const state=()=>ui(`JSON.stringify({stop:!!document.querySelector('button[aria-label="停止回复"]'),send:document.querySelector('button[aria-label="发送消息"]')?.disabled??'missing',draft:(document.querySelector('textarea[aria-label="对话输入"]')?.value||'').slice(0,12),error:(document.querySelector('.chat-error')?.textContent||'').slice(0,60),turns:document.querySelectorAll('.chat-turn').length})`);
       for(let i=0;i<100;i++){if(await released())break;await wait(100);}
       assert.ok(await released(),'cancellation did not release composer: '+await state());
-      assert.equal(await ui(`document.querySelector('textarea[aria-label="对话输入"]').value`),'请详细介绍你喜欢的十种茶。','stopping puts the question back in the composer: '+await state());
-    });
+      assert.equal(await ui(`document.querySelector('textarea[aria-label="对话输入"]').value`),nextDraft||'请详细介绍你喜欢的十种茶。','unexpected draft after stopping: '+await state());
+      if(nextDraft)assert.equal(await ui(`!!document.querySelector('.chat-error .chat-retry')`),false,'retry must not submit the new draft');
+    };
+    await check('stop generation returns the chat to an editable state',()=>checkStop());
+    await check('stopping a reply preserves text typed while it was streaming',()=>checkStop('下一条还没写完'));
     await check('the running chat is written to the conversation file and listed in the rail',async()=>{
       const file=path.join(app.getPath('userData'),'conversations.json');
       assert.ok(fs.existsSync(file),'persistence is on by default, so the file should exist');
@@ -112,6 +126,37 @@ async function run({app,window,sidecar,stopAndQuit}) {
       assert.equal(await ui(`document.querySelectorAll('.chat-turn').length`),before-1);
       assert.equal(active(),before-1,'deleting a turn is written back to the store');
       assert.equal(await ui(`!![...document.querySelectorAll('.chat-turn')].at(-1).querySelector('button[aria-label="重新生成这条回答"]')`),false,'a user turn offers no regeneration');
+    });
+    await check('text follow-ups survive attachment eviction in the open chat',async()=>{
+      const {dialog}=require('electron'),original=dialog.showOpenDialog;
+      const dir=fs.mkdtempSync(path.join(app.getPath('userData'),'chat-fixture-'));
+      const file=path.join(dir,'notes.txt');
+      const pick=async()=>{
+        await ui(`document.querySelector('button[aria-label="添加图片或文档"]').click()`);
+        for(let i=0;i<100;i++){
+          if(await ui(`!!document.querySelector('.composer-attachments .chat-file') && !document.querySelector('button[aria-label="添加图片或文档"]').disabled`))return;
+          await wait(50);
+        }
+        throw Error('Attachment did not reach the composer');
+      };
+      try{
+        fs.writeFileSync(file,'Yuki test document');
+        dialog.showOpenDialog=async()=>({canceled:false,filePaths:[file]});
+        await pick();
+        await ask('读一下附件');
+        assert.equal(await ui(`document.querySelectorAll('.chat-turn .chat-file').length`),1);
+        // Fill the remaining 23 cache slots, then evict the sent document via the UI.
+        await ui(`(async()=>{for(let i=0;i<23;i++)await window.yukiHost.aiAttach();})()`);
+        await pick();
+        await ui(`document.querySelector('.composer-attachments button').click()`);
+        const count=await ui(`document.querySelectorAll('.chat-turn').length`);
+        await ask('继续');
+        assert.equal(await ui(`document.querySelectorAll('.chat-turn').length`),count+2);
+        assert.equal(await ui(`document.querySelector('.chat-turn .chat-file').textContent`),'notes.txt');
+      }finally{
+        dialog.showOpenDialog=original;
+        fs.rmSync(dir,{recursive:true,force:true});
+      }
     });
   assert.deepEqual(errors,[],'renderer console errors');
   await sidecar.stop();

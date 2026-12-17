@@ -5,11 +5,13 @@ from pathlib import Path
 import tempfile
 import json
 import unittest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from main import PetApplication
 from pet_backend import PetService
+from pet_menu import CompanionMenu
 from settings_model import SettingsStore
 
 
@@ -20,6 +22,12 @@ class MenuTests(unittest.TestCase):
         cls.app.setQuitOnLastWindowClosed(False)
 
     def setUp(self):
+        old_size = CompanionMenu._last_size
+        old_resized = CompanionMenu._user_resized
+        self.addCleanup(setattr, CompanionMenu, '_last_size', old_size)
+        self.addCleanup(setattr, CompanionMenu, '_user_resized', old_resized)
+        CompanionMenu._last_size = QSize(328, 0)
+        CompanionMenu._user_resized = False
         self.directory = tempfile.TemporaryDirectory(prefix='yuki-menu-')
         self.controller = PetApplication(self.app, SettingsStore(Path(self.directory.name)/'settings.ini'),
                                          enable_tray=False, create_console=False)
@@ -88,6 +96,83 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(sent[-1],('todo-done','t1'))
         pane.refresh({**state,'todos':[],'todoCount':0})
         self.assertFalse(pane.empty.isHidden())
+
+    def assert_menu_layout(self, menu):
+        self.app.processEvents()
+        body = menu.actionGeometry(menu.chat_action)
+        self.assertEqual(menu.composer.geometry(), body)
+        self.assertEqual(menu.sizeHint(), menu.size())
+        bottom = -1
+        for action in menu.actions():
+            bounds = menu.actionGeometry(action)
+            self.assertTrue(menu.rect().contains(bounds), (action.objectName(), bounds, menu.rect()))
+            self.assertEqual(bounds.width(), body.width())
+            self.assertGreater(bounds.top(), bottom)
+            if action.objectName():
+                self.assertEqual(menu.actionAt(bounds.center()), action)
+            bottom = bounds.bottom()
+        self.assertLessEqual(menu.height() - bottom, 14)
+
+    def drag_handle(self, menu, target):
+        grip = menu.resize_handle
+        start = grip.rect().center()
+        end = start + QPoint(target.width() - menu.width(), target.height() - menu.height())
+        left = Qt.MouseButton.LeftButton
+        QTest.mousePress(grip, left, Qt.KeyboardModifier.NoModifier, start)
+        try:
+            # Use explicit global coordinates so the drag also works offscreen.
+            self.app.sendEvent(grip, QMouseEvent(
+                QEvent.Type.MouseMove, end.toPointF(), grip.mapToGlobal(end).toPointF(),
+                Qt.MouseButton.NoButton, left, Qt.KeyboardModifier.NoModifier))
+        finally:
+            QTest.mouseRelease(grip, left, Qt.KeyboardModifier.NoModifier, start)
+        self.app.processEvents()
+        self.assertTrue(menu.isVisible())
+        self.assertEqual(menu.size(), target)
+
+    def test_drag_reopen_restores_size_and_action_hit_areas(self):
+        menu = self.menu
+        area = menu.screen().availableGeometry()
+        menu.popup(area.topLeft() + QPoint(5, 5))
+        self.app.processEvents()
+        large = QSize(min(468, area.width()-40), max(menu.minimumHeight(), min(612, area.height()-40)))
+        self.drag_handle(menu, large)
+        self.assert_menu_layout(menu)
+        menu.close()
+        # PetMenu.show creates a fresh menu, while a tray menu is reused.
+        fresh = self.controller.create_menu(self.controller.pet)
+        self.addCleanup(fresh.deleteLater)
+        fresh.popup(area.bottomRight() - QPoint(4, 4))
+        self.app.processEvents()
+        self.assertEqual(fresh.size(), large)
+        self.assertTrue(area.contains(fresh.geometry()))
+        self.assert_menu_layout(fresh)
+        small = QSize(295, max(fresh.minimumHeight(), min(410, large.height())))
+        self.drag_handle(fresh, small)
+        self.assertLess(small.width(), large.width())
+        for tab in range(4):
+            fresh.tabs.setCurrentIndex(tab)
+            self.assert_menu_layout(fresh)
+        fresh.close()
+        for popup in (fresh, menu):
+            popup.popup(area.topLeft() + QPoint(5, 5))
+            self.app.processEvents()
+            self.assertEqual(popup.size(), small)
+            self.assert_menu_layout(popup)
+            popup.close()
+
+    def test_short_screen_does_not_replace_dragged_size(self):
+        self.menu.popup(QPoint(5, 5))
+        self.app.processEvents()
+        self.menu.resize_from_handle(410, 590)
+        preferred = self.menu.size()
+        self.menu.fit_available_height(440)
+        self.assertLessEqual(self.menu.height(), 440)
+        self.assert_menu_layout(self.menu)
+        self.menu.fit_available_height()
+        self.assertEqual(self.menu.size(), preferred)
+        self.menu.resize_from_handle(1, 1)
+        self.assert_menu_layout(self.menu)
 
     def test_short_menu_scrolls_tools_and_recovers_height(self):
         self.menu.fit_available_height(440)

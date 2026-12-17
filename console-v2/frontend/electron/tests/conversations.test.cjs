@@ -20,6 +20,52 @@ test('conversations persist across restarts and take their title from the first 
   assert.deepEqual(reloaded.snapshot().messages.map(item=>item.content),['今天过得怎么样','很好']);
   assert.equal(reloaded.snapshot().activeId,id);assert.equal(reloaded.snapshot().persistence,true);
 });
+test('restored chats keep file labels but only live attachments can enter the next model request',async t=>{
+  const {Assistant}=require('../main/assistant.cjs');
+  const file=store(t,'conversations.json'),document=path.join(path.dirname(file),'notes.txt');
+  fs.writeFileSync(document,'synthetic document body');
+  const original=new Assistant();
+  const first=await original.attachments.add(document),second=await original.attachments.add(document);
+  const load=assistant=>Conversations.loadAsync(file,{maxSessions:1,hasAttachment:id=>assistant.attachments.items.has(id)});
+  const chats=await load(original);
+  const id=(await chats.create()).activeId;
+  await chats.store(id,[{...user('q','介绍附件'),attachments:[first.id,second.id],files:[first,second]},bot('a','已介绍')]);
+  const requests=[];
+  const restarted=new Assistant({fetchImpl:async (url,options)=>{
+    requests.push(JSON.parse(options.body));
+    return new Response('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n');
+  }});
+  async function followUp({messages}){
+    assert.deepEqual(messages[0].files.map(item=>item.name),['notes.txt','notes.txt']);
+    assert.equal(messages[0].attachments,undefined);
+    const result=await restarted.chat({id:'next',model:'test',messages:[...messages,user('next','继续')]},()=>{});
+    assert.equal(result.text,'ok');
+    assert.deepEqual(requests.at(-1).messages.slice(-3).map(item=>item.content),['介绍附件','已介绍','继续']);
+  }
+  await followUp((await load(restarted)).snapshot());
+  await chats.create();
+  await followUp(await (await load(restarted)).open(id));
+  assert.throws(()=>restarted.reviewAttachments([first.id],'test'),/附件已失效/);
+});
+
+test('switching recent chats and reopening archives use the current attachment cache',async t=>{
+  const file=store(t,'conversations.json');
+  const available=new Set(['a','b']);
+  const chats=await Conversations.loadAsync(file,{maxSessions:2,hasAttachment:id=>available.has(id)});
+  const id=(await chats.create()).activeId;
+  await chats.store(id,[{...user('q','附件'),attachments:['a','b']}]);
+  const next=(await chats.create()).activeId;
+  available.delete('a');
+  assert.deepEqual((await chats.open(id)).messages[0].attachments,['b']);
+  await chats.open(next);
+  await chats.store(next,[user('u','最近对话')]);
+  await chats.create();
+  assert.equal(chats.snapshot().archive[0].id,id);
+  assert.deepEqual((await chats.open(id)).messages[0].attachments,['b']);
+  available.clear();
+  assert.equal(chats.snapshot().messages[0].attachments,undefined);
+});
+
 test('the recent list stays bounded and older conversations can be reopened after restart',t=>{
   const file=store(t,'many.json');const chats=new Conversations(file,{maxSessions:3});
   const ids=[];

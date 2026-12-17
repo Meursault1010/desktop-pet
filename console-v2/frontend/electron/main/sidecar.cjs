@@ -82,10 +82,14 @@ class Sidecar extends EventEmitter {
     this.stopping=true;
     const child=this.child;if(!child)return;
     const closed=new Promise(resolve=>child.once('close',resolve));
-    try {if(this.ready)await this.request('shutdown');}catch{}
+    // The packaged Qt process acknowledges shutdown before releasing its resources.
+    let graceMs=2500;
+    try {
+      if(this.ready){await this.request('shutdown');graceMs=5000;}
+    }catch{}
     child.stdin.end();
     let timer;
-    await Promise.race([closed,new Promise(resolve=>{timer=setTimeout(()=>{child.kill();resolve();},2500);})]);
+    await Promise.race([closed,new Promise(resolve=>{timer=setTimeout(()=>{child.kill();resolve();},graceMs);})]);
     clearTimeout(timer);
     if(this.child===child && child.exitCode===null) {
       await Promise.race([closed,new Promise(resolve=>setTimeout(resolve,1000))]);
